@@ -1040,6 +1040,15 @@ impl Kademlia {
 
     /// [`Kademlia`] event loop.
     pub async fn run(mut self) -> crate::Result<()> {
+        let result = self.event_loop().await;
+
+        // `KademliaHandle::shutdown` returns once `event_tx` is dropped, so unregister first
+        drop(self.service);
+        drop(self.event_tx);
+        result
+    }
+
+    async fn event_loop(&mut self) -> crate::Result<()> {
         tracing::debug!(target: LOG_TARGET, "starting kademlia event loop");
 
         loop {
