@@ -1087,4 +1087,34 @@ mod tests {
         let context = protocol_context(tx2, ProtocolCodec::UnsignedVarint(None));
         assert!(registry.insert(ProtocolName::from("/notif/2"), context).is_empty());
     }
+
+    #[tokio::test]
+    async fn later_protocols_get_connections_in_the_order_they_were_established() {
+        let registry = ProtocolRegistry::default();
+        let mut protocol_sets = Vec::new();
+        for id in [5usize, 3, 7, 1, 6, 2, 4, 0].map(ConnectionId::from) {
+            let mut protocol_set =
+                ProtocolSet::new(id, channel(64).0, Default::default(), registry.clone());
+            protocol_set
+                .report_connection_established(
+                    PeerId::random(),
+                    Endpoint::listener(Multiaddr::empty(), id),
+                )
+                .await;
+            protocol_sets.push(protocol_set);
+        }
+        protocol_sets.remove(2);
+
+        let (tx, _rx) = channel(64);
+        let context = protocol_context(tx, ProtocolCodec::UnsignedVarint(None));
+        let connections: Vec<_> = registry
+            .insert(ProtocolName::from("/notif/1"), context)
+            .into_iter()
+            .map(|(_, endpoint, _)| endpoint.connection_id())
+            .collect();
+        assert_eq!(
+            connections,
+            [5usize, 3, 1, 6, 2, 4, 0].map(ConnectionId::from)
+        );
+    }
 }

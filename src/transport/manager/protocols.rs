@@ -60,7 +60,9 @@ struct Protocols {
     /// Maps a fallback name to the main protocol name.
     fallback_names: HashMap<ProtocolName, ProtocolName>,
     keep_alives: Arc<HashMap<ProtocolName, SubstreamKeepAlive>>,
-    connections: HashMap<ConnectionId, (PeerId, Endpoint, ConnectionHandle)>,
+    /// In the order they were established, so a protocol installed later picks the same primary
+    /// connection to a peer as the others.
+    connections: Vec<(PeerId, Endpoint, ConnectionHandle)>,
 }
 
 impl Protocols {
@@ -89,7 +91,7 @@ impl Protocols {
             contexts,
             fallback_names,
             keep_alives: Arc::new(keep_alives),
-            connections: HashMap::new(),
+            connections: Vec::new(),
         }
     }
 }
@@ -127,7 +129,7 @@ impl ProtocolRegistry {
         Self::rebuild(&mut protocols, |contexts| {
             contexts.insert(protocol, context)
         });
-        protocols.connections.values().cloned().collect()
+        protocols.connections.clone()
     }
 
     /// Track an established connection and return the protocols that must be told about it.
@@ -138,7 +140,7 @@ impl ProtocolRegistry {
         handle: ConnectionHandle,
     ) -> Vec<(ProtocolName, Sender<InnerTransportEvent>)> {
         let mut protocols = self.0.write();
-        protocols.connections.insert(endpoint.connection_id(), (peer, endpoint, handle));
+        protocols.connections.push((peer, endpoint, handle));
         Self::senders_of(&protocols)
     }
 
@@ -148,10 +150,15 @@ impl ProtocolRegistry {
         connection_id: ConnectionId,
     ) -> Vec<(ProtocolName, Sender<InnerTransportEvent>)> {
         let mut protocols = self.0.write();
-        match protocols.connections.remove(&connection_id) {
-            Some(_) => Self::senders_of(&protocols),
-            None => Vec::new(),
-        }
+        let Some(index) = protocols
+            .connections
+            .iter()
+            .position(|(_, endpoint, _)| endpoint.connection_id() == connection_id)
+        else {
+            return Vec::new();
+        };
+        protocols.connections.remove(index);
+        Self::senders_of(&protocols)
     }
 
     /// Remove `protocol` if it's still installed with `tx`.
