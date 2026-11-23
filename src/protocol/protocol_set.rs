@@ -229,6 +229,7 @@ pub struct ProtocolSet {
     rx: Receiver<ProtocolCommand>,
     #[allow(unused)]
     next_substream_id: Arc<AtomicUsize>,
+    established: bool,
 }
 
 impl ProtocolSet {
@@ -246,6 +247,7 @@ impl ProtocolSet {
             protocols,
             next_substream_id,
             connection: ConnectionHandle::new(connection_id, tx),
+            established: false,
         }
     }
 
@@ -358,6 +360,7 @@ impl ProtocolSet {
         // open
         let senders =
             self.protocols.add_connection(peer, endpoint.clone(), self.connection.clone());
+        self.established = true;
 
         Self::report_to(senders, || InnerTransportEvent::ConnectionEstablished {
             peer,
@@ -374,6 +377,7 @@ impl ProtocolSet {
         peer: PeerId,
         connection_id: ConnectionId,
     ) -> crate::Result<()> {
+        self.established = false;
         Self::report_to(self.protocols.remove_connection(connection_id), || {
             InnerTransportEvent::ConnectionClosed {
                 peer,
@@ -392,6 +396,15 @@ impl ProtocolSet {
             })
             .await
             .map_err(From::from)
+    }
+}
+
+impl Drop for ProtocolSet {
+    fn drop(&mut self) {
+        // the connection ended without reporting the close, e.g. its task panicked
+        if self.established {
+            self.protocols.remove_connection(*self.connection.connection_id());
+        }
     }
 }
 
@@ -1043,5 +1056,35 @@ mod tests {
             })
         ));
         assert!(rx_b.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn connection_dropped_without_close_is_not_reported_to_later_protocols() {
+        let registry = ProtocolRegistry::default();
+        let connection_id = ConnectionId::from(0usize);
+        let mut protocol_set = ProtocolSet::new(
+            connection_id,
+            channel(64).0,
+            Default::default(),
+            registry.clone(),
+        );
+        protocol_set
+            .report_connection_established(
+                PeerId::random(),
+                Endpoint::listener(Multiaddr::empty(), connection_id),
+            )
+            .await;
+
+        let (tx1, _rx1) = channel(64);
+        let context = protocol_context(tx1, ProtocolCodec::UnsignedVarint(None));
+        assert_eq!(
+            registry.insert(ProtocolName::from("/notif/1"), context).len(),
+            1
+        );
+
+        drop(protocol_set);
+        let (tx2, _rx2) = channel(64);
+        let context = protocol_context(tx2, ProtocolCodec::UnsignedVarint(None));
+        assert!(registry.insert(ProtocolName::from("/notif/2"), context).is_empty());
     }
 }
