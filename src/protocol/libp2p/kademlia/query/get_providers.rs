@@ -25,13 +25,16 @@ use crate::{
         message::KademliaMessage,
         query::{QueryAction, QueryId},
         record::{ContentProvider, Key as RecordKey},
-        types::{Distance, KademliaPeer, Key},
+        types::{ConnectionType, Distance, KademliaPeer, Key, MAX_ADDRESSES},
     },
     types::multiaddr::Multiaddr,
     PeerId,
 };
 
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::{
+    cmp::Reverse,
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
+};
 
 /// Logging target for the file.
 const LOG_TARGET: &str = "litep2p::ipfs::kademlia::query::get_providers";
@@ -41,6 +44,9 @@ const LOG_TARGET: &str = "litep2p::ipfs::kademlia::query::get_providers";
 pub struct GetProvidersConfig {
     /// Local peer ID.
     pub local_peer_id: PeerId,
+
+    /// Replication factor.
+    pub replication_factor: usize,
 
     /// Parallelism factor.
     pub parallelism_factor: usize,
@@ -75,8 +81,11 @@ pub struct GetProvidersContext {
     /// Candidates.
     pub candidates: BTreeMap<Distance, KademliaPeer>,
 
-    /// Found providers.
-    pub found_providers: Vec<KademliaPeer>,
+    /// Distances of the `replication_factor` closest peers that responded.
+    responses: BTreeSet<Distance>,
+
+    /// Found providers, with the number of responders that reported each address.
+    pub found_providers: HashMap<PeerId, HashMap<Multiaddr, usize>>,
 }
 
 impl GetProvidersContext {
@@ -98,14 +107,24 @@ impl GetProvidersContext {
             candidates,
             pending: HashMap::new(),
             queried: HashSet::new(),
-            found_providers: Vec::new(),
+            responses: BTreeSet::new(),
+            found_providers: HashMap::new(),
         }
     }
 
     /// Get the found providers.
     pub fn found_providers(self) -> Vec<ContentProvider> {
+        let found_providers = self.found_providers.into_iter().map(|(peer, addresses)| {
+            let mut addresses = addresses.into_iter().collect::<Vec<_>>();
+            addresses.sort_unstable_by_key(|(_, responders)| Reverse(*responders));
+            let addresses =
+                addresses.into_iter().take(MAX_ADDRESSES).map(|(address, _)| address).collect();
+
+            KademliaPeer::new(peer, addresses, ConnectionType::NotConnected)
+        });
+
         Self::merge_and_sort_providers(
-            self.config.known_providers.into_iter().chain(self.found_providers),
+            self.config.known_providers.into_iter().chain(found_providers),
             self.config.target,
         )
     }
@@ -178,11 +197,26 @@ impl GetProvidersContext {
             return None;
         };
 
-        self.found_providers.extend(providers);
+        let mut reported = HashSet::new();
+        for provider in providers {
+            if !reported.insert(provider.peer) {
+                continue;
+            }
+
+            let addresses = self.found_providers.entry(provider.peer).or_default();
+            for address in provider.addresses() {
+                *addresses.entry(address).or_default() += 1;
+            }
+        }
 
         // Add the queried peer to `queried` and all new peers which haven't been
         // queried to `candidates`
         self.queried.insert(peer.peer);
+
+        self.responses.insert(self.config.target.distance(&peer.key));
+        if self.responses.len() > self.config.replication_factor {
+            self.responses.pop_last();
+        }
 
         let to_query_candidate = closer_peers.into_iter().filter_map(|peer| {
             // Peer already produced a response.
@@ -266,9 +300,27 @@ impl GetProvidersContext {
         self.pending.is_empty() && self.candidates.is_empty()
     }
 
+    /// Check if no known peer is closer than the `replication_factor` closest responders.
+    fn closest_peers_responded(&self) -> bool {
+        if self.responses.len() < self.config.replication_factor {
+            return false;
+        }
+        let Some(furthest) = self.responses.last() else {
+            return false;
+        };
+
+        self.candidates
+            .first_key_value()
+            .is_none_or(|(distance, _)| distance > furthest)
+            && self
+                .pending
+                .values()
+                .all(|peer| self.config.target.distance(&peer.key) > *furthest)
+    }
+
     /// Get next action for a `GET_PROVIDERS` query.
     pub fn next_action(&mut self) -> Option<QueryAction> {
-        if self.is_done() {
+        if self.is_done() || self.closest_peers_responded() {
             // If we cannot make progress, return the final result.
             // A query failed when we are not able to find any providers.
             if self.found_providers.is_empty() {
@@ -293,12 +345,12 @@ impl GetProvidersContext {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::protocol::libp2p::kademlia::types::ConnectionType;
     use multiaddr::multiaddr;
 
     fn default_config() -> GetProvidersConfig {
         GetProvidersConfig {
             local_peer_id: PeerId::random(),
+            replication_factor: 20,
             parallelism_factor: 3,
             query: QueryId(0),
             target: Key::new(vec![1, 2, 3].into()),
@@ -432,14 +484,14 @@ mod tests {
         context.register_response(peer_b, providers, candidates);
         assert_eq!(context.pending.len(), 1);
         assert_eq!(context.queried.len(), 2);
-        assert_eq!(context.found_providers.len(), 4);
+        assert_eq!(context.found_providers.len(), 3);
         assert_eq!(context.candidates.len(), 1);
 
         // Peer C fails.
         context.register_response_failure(peer_c);
         assert!(context.pending.is_empty());
         assert_eq!(context.queried.len(), 3);
-        assert_eq!(context.found_providers.len(), 4);
+        assert_eq!(context.found_providers.len(), 3);
 
         // Drain the last candidate.
         let event = context.next_action().unwrap();
@@ -473,6 +525,44 @@ mod tests {
         assert!(found_providers.contains(&provider2));
         assert!(found_providers.contains(&provider3));
         assert!(found_providers.contains(&provider4));
+    }
+
+    #[test]
+    fn stops_when_closest_peers_responded() {
+        let config = GetProvidersConfig {
+            replication_factor: 2,
+            ..default_config()
+        };
+
+        let mut peers = (0..10).map(|_| PeerId::random()).collect::<Vec<_>>();
+        peers.sort_by_key(|peer| Key::from(*peer).distance(&config.target));
+
+        let candidates = [peers[1], peers[2]].iter().map(|peer| peer_to_kad(*peer)).collect();
+        let mut context = GetProvidersContext::new(config, candidates);
+
+        for _ in 0..2 {
+            assert!(matches!(
+                context.next_action(),
+                Some(QueryAction::SendMessage { .. })
+            ));
+        }
+
+        let closer_peers = peers[3..].iter().map(|peer| peer_to_kad(*peer)).collect::<Vec<_>>();
+        context.register_response(peers[1], vec![], closer_peers);
+        context.register_response(peers[2], vec![], vec![peer_to_kad(peers[0])]);
+
+        // A candidate closer than the furthest responder is still queried.
+        match context.next_action() {
+            Some(QueryAction::SendMessage { peer, .. }) => assert_eq!(peer, peers[0]),
+            event => panic!("Unexpected event {event:?}"),
+        }
+        context.register_response(peers[0], vec![], vec![]);
+
+        assert!(matches!(
+            context.next_action(),
+            Some(QueryAction::QueryFailed { .. })
+        ));
+        assert_eq!(context.candidates.len(), 7);
     }
 
     #[test]
@@ -528,5 +618,71 @@ mod tests {
         assert!(addresses.contains(&address3));
         assert!(addresses.contains(&address4));
         assert!(addresses.contains(&address5));
+    }
+
+    #[test]
+    fn provider_addresses_bounded_across_responses() {
+        let peers = (0..3).map(|_| PeerId::random()).collect::<Vec<_>>();
+        let mut context = GetProvidersContext::new(
+            default_config(),
+            peers.iter().map(|peer| peer_to_kad(*peer)).collect(),
+        );
+        for _ in 0..3 {
+            context.next_action().unwrap();
+        }
+
+        let provider = PeerId::random();
+        let mut port = 0u16;
+        for peer in peers {
+            let providers = (0..20).map(|_| {
+                let addresses = (0..MAX_ADDRESSES)
+                    .map(|_| {
+                        port += 1;
+                        multiaddr!(Ip4([1, 1, 1, 1]), Tcp(port))
+                    })
+                    .collect();
+                peer_to_kad_with_addresses(provider, addresses)
+            });
+            context.register_response(peer, providers.collect::<Vec<_>>(), vec![]);
+        }
+
+        let found_providers = context.found_providers();
+        assert_eq!(found_providers.len(), 1);
+        assert_eq!(found_providers[0].addresses.len(), MAX_ADDRESSES);
+    }
+
+    #[test]
+    fn first_responder_cannot_crowd_out_provider_addresses() {
+        let peers = (0..3).map(|_| PeerId::random()).collect::<Vec<_>>();
+        let mut context = GetProvidersContext::new(
+            default_config(),
+            peers.iter().map(|peer| peer_to_kad(*peer)).collect(),
+        );
+        for _ in 0..3 {
+            context.next_action().unwrap();
+        }
+
+        let provider = PeerId::random();
+        let bogus = (0..2 * MAX_ADDRESSES as u16)
+            .map(|port| multiaddr!(Ip4([1, 1, 1, 1]), Tcp(port)))
+            .collect();
+        context.register_response(
+            peers[0],
+            vec![peer_to_kad_with_addresses(provider, bogus)],
+            vec![],
+        );
+
+        let address = multiaddr!(Ip4([8, 8, 8, 8]), Tcp(30333u16));
+        for peer in &peers[1..] {
+            context.register_response(
+                *peer,
+                vec![peer_to_kad_with_addresses(provider, vec![address.clone()])],
+                vec![],
+            );
+        }
+
+        let found_providers = context.found_providers();
+        assert_eq!(found_providers.len(), 1);
+        assert!(found_providers[0].addresses.contains(&address));
     }
 }

@@ -282,7 +282,9 @@ impl Kademlia {
         // Apart from the failing query, we need to fail all other pending queries for the peer
         // being disconnected.
         if let Some(PeerContext { pending_actions }) = self.peers.remove(&peer) {
-            pending_actions.into_iter().for_each(|(_, action)| {
+            pending_actions.into_iter().for_each(|(substream_id, action)| {
+                self.pending_substreams.remove(&substream_id);
+
                 // Don't report failure twice for the same `query_id` if it was already reported
                 // above. (We can still have other pending queries for the peer that
                 // need to be reported.)
@@ -470,8 +472,13 @@ impl Kademlia {
     ) -> crate::Result<()> {
         tracing::trace!(target: LOG_TARGET, ?peer, query = ?query_id, "handle message from peer");
 
-        let mut message = KademliaMessage::from_bytes(message, self.replication_factor)
-            .ok_or(Error::InvalidData)?;
+        let Some(mut message) = KademliaMessage::from_bytes(message, self.replication_factor)
+        else {
+            if let Some(query_id) = query_id {
+                self.engine.register_response_failure(query_id, peer);
+            }
+            return Err(Error::InvalidData);
+        };
         if self.remote_address_mode == RemoteAddressMode::GlobalOnly {
             message.retain_global_addresses();
         }
@@ -2224,5 +2231,133 @@ mod tests {
             }
         }
         assert_eq!(routing_table_updates, vec![vec![responder_peer]]);
+    }
+
+    #[tokio::test]
+    async fn stale_substream_open_failure_after_disconnect_ignored() {
+        let (mut kademlia, context, _manager) = make_kademlia();
+        let peer = PeerId::random();
+        let address = Multiaddr::from_str("/ip4/1.1.1.1/tcp/30333").unwrap();
+
+        let (connection_tx, mut connection_rx) = channel(64);
+        let connection_id = ConnectionId::from(0usize);
+        context
+            .transport_tx
+            .send(InnerTransportEvent::ConnectionEstablished {
+                peer,
+                connection: connection_id,
+                endpoint: Endpoint::dialer(address.clone(), connection_id),
+                sender: ConnectionHandle::new(connection_id, connection_tx),
+            })
+            .await
+            .unwrap();
+        let Some(TransportEvent::ConnectionEstablished { peer, endpoint }) =
+            kademlia.service.next().await
+        else {
+            panic!("expected `ConnectionEstablished`");
+        };
+        kademlia.on_connection_established(peer, endpoint);
+
+        let put_record = |query| QueryAction::PutRecordToFoundNodes {
+            query,
+            record: Record::new(RecordKey::from(vec![1, 2, 3]), vec![4, 5, 6]),
+            peers: vec![KademliaPeer::new(
+                peer,
+                vec![address.clone()],
+                ConnectionType::Connected,
+            )],
+            quorum: Quorum::All,
+        };
+
+        kademlia.on_query_action(put_record(QueryId(0))).await.unwrap();
+        let Ok(ProtocolCommand::OpenSubstream {
+            substream_id: stale,
+            ..
+        }) = connection_rx.try_recv()
+        else {
+            panic!("expected `OpenSubstream`");
+        };
+
+        // E.g. the remote reset an inbound substream while ours is still opening.
+        kademlia.disconnect_peer(peer, None).await;
+        match kademlia.engine.next_action() {
+            Some(QueryAction::QueryFailed { query }) => assert_eq!(query, QueryId(0)),
+            action => panic!("unexpected action: {action:?}"),
+        }
+
+        kademlia.on_query_action(put_record(QueryId(1))).await.unwrap();
+        let Ok(ProtocolCommand::OpenSubstream { substream_id, .. }) = connection_rx.try_recv()
+        else {
+            panic!("expected `OpenSubstream`");
+        };
+
+        context
+            .transport_tx
+            .send(InnerTransportEvent::SubstreamOpenFailure {
+                substream: stale,
+                error: SubstreamError::ConnectionClosed,
+            })
+            .await
+            .unwrap();
+        let Some(TransportEvent::SubstreamOpenFailure { substream, error }) =
+            kademlia.service.next().await
+        else {
+            panic!("expected `SubstreamOpenFailure`");
+        };
+        kademlia.on_substream_open_failure(substream, error).await;
+
+        if let Some(action) = kademlia.engine.next_action() {
+            panic!("unexpected action: {action:?}");
+        }
+        assert!(kademlia.peers[&peer].pending_actions.contains_key(&substream_id));
+        assert_eq!(
+            kademlia.pending_substreams,
+            HashMap::from([(substream_id, peer)])
+        );
+    }
+
+    #[tokio::test]
+    async fn undecodable_response_fails_query() {
+        let (mut kademlia, _context, _manager) =
+            make_kademlia_with(KademliaMode::Client, RemoteAddressMode::All);
+
+        let peer = PeerId::random();
+        let query = QueryId(0);
+        kademlia.engine.start_find_node(
+            query,
+            PeerId::random(),
+            VecDeque::from([KademliaPeer::new(
+                peer,
+                vec![],
+                ConnectionType::NotConnected,
+            )]),
+        );
+        match kademlia.engine.next_action() {
+            Some(QueryAction::SendMessage { peer: queried, .. }) => assert_eq!(queried, peer),
+            action => panic!("unexpected action: {action:?}"),
+        }
+
+        let ping = schema::kademlia::Message {
+            r#type: 5,
+            ..Default::default()
+        };
+        assert!(kademlia
+            .on_message_received(
+                peer,
+                Some(query),
+                BytesMut::from(&prost::Message::encode_to_vec(&ping)[..]),
+                Substream::new_mock(
+                    peer,
+                    SubstreamId::from(0usize),
+                    Box::new(MockSubstream::new()),
+                ),
+            )
+            .await
+            .is_err());
+
+        match kademlia.engine.next_action() {
+            Some(QueryAction::QueryFailed { query: failed }) => assert_eq!(failed, query),
+            action => panic!("unexpected action: {action:?}"),
+        }
     }
 }
