@@ -81,40 +81,59 @@ impl ConnectionLimitsConfig {
 const DROPPED_OPENINGS_REPORT_INTERVAL: Duration = Duration::from_secs(5 * 60);
 
 /// Rate-limits reports of inbound openings dropped at capacity.
-#[derive(Debug, Default)]
-pub(crate) struct DroppedOpenings {
-    /// Drops since the last report.
+pub(crate) type DroppedOpenings = ReportLimiter<{ DROPPED_OPENINGS_REPORT_INTERVAL.as_secs() }>;
+
+#[cfg(test)]
+impl DroppedOpenings {
+    /// Whether any drop was recorded.
+    pub(crate) fn has_drops(&self) -> bool {
+        self.last_report.is_some()
+    }
+}
+
+/// Rate-limits reports of events to one per `INTERVAL_SECS`.
+#[derive(Debug)]
+pub(crate) struct ReportLimiter<const INTERVAL_SECS: u64> {
+    /// Events since the last report.
     count: usize,
     /// Time of the last report.
     last_report: Option<Instant>,
 }
 
-impl DroppedOpenings {
-    /// Record a drop.
-    ///
-    /// Returns the number of drops since the last report if a report is due: on the first
-    /// drop, then at most once per interval.
-    pub(crate) fn record(&mut self) -> Option<usize> {
-        self.record_at(Instant::now())
+impl<const INTERVAL_SECS: u64> ReportLimiter<INTERVAL_SECS> {
+    /// Create new [`ReportLimiter`].
+    pub(crate) const fn new() -> Self {
+        Self {
+            count: 0,
+            last_report: None,
+        }
     }
 
-    /// Whether any drop was recorded.
-    #[cfg(test)]
-    pub(crate) fn has_drops(&self) -> bool {
-        self.last_report.is_some()
+    /// Record an event.
+    ///
+    /// Returns the number of events since the last report if a report is due: on the first
+    /// event, then at most once per interval.
+    pub(crate) fn record(&mut self) -> Option<usize> {
+        self.record_at(Instant::now())
     }
 
     fn record_at(&mut self, now: Instant) -> Option<usize> {
         self.count += 1;
 
         if self.last_report.is_some_and(|last_report| {
-            now.saturating_duration_since(last_report) < DROPPED_OPENINGS_REPORT_INTERVAL
+            now.saturating_duration_since(last_report) < Duration::from_secs(INTERVAL_SECS)
         }) {
             return None;
         }
 
         self.last_report = Some(now);
         Some(std::mem::take(&mut self.count))
+    }
+}
+
+impl<const INTERVAL_SECS: u64> Default for ReportLimiter<INTERVAL_SECS> {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
