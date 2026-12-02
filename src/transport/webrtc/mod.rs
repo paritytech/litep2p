@@ -30,7 +30,7 @@ use crate::{
             connection::WebRtcConnection,
             listener::WebRtcListener,
             opening::OpeningWebRtcConnection,
-            rtc::{guard, Rtc},
+            rtc::{catch_panic, Rtc},
             socket::WebRtcSocket,
         },
         Endpoint, Transport, TransportBuilder, TransportEvent,
@@ -219,7 +219,7 @@ impl WebRtcTransport {
         pass: &str,
         addrs: &AddressPair,
     ) -> crate::Result<(Rtc, ChannelId)> {
-        let (rtc, noise_channel_id) = guard(|| self.build_rtc(ufrag, pass, addrs))??;
+        let (rtc, noise_channel_id) = catch_panic(|| self.build_rtc(ufrag, pass, addrs))??;
 
         Ok((Rtc::new(rtc), noise_channel_id))
     }
@@ -465,7 +465,7 @@ impl WebRtcTransport {
 
         // If an opening connection already exists for this source, route all packets to it
         if let Some(opening_conn) = self.opening.get_mut(&addrs) {
-            let contents = guard(|| DatagramRecv::try_from(buffer.as_slice()))?
+            let contents = catch_panic(|| DatagramRecv::try_from(buffer.as_slice()))?
                 .map_err(|_| Error::InvalidData)?;
 
             tracing::trace!(
@@ -509,10 +509,10 @@ impl WebRtcTransport {
         };
         let deadline = opening_deadline(Instant::now(), self.connection_open_timeout);
 
-        let contents =
-            guard(|| DatagramRecv::try_from(buffer.as_slice()))?.map_err(|_| Error::InvalidData)?;
-        let stun_message =
-            guard(|| str0m::ice::StunMessage::parse(&buffer))?.map_err(|_| Error::InvalidData)?;
+        let contents = catch_panic(|| DatagramRecv::try_from(buffer.as_slice()))?
+            .map_err(|_| Error::InvalidData)?;
+        let stun_message = catch_panic(|| str0m::ice::StunMessage::parse(&buffer))?
+            .map_err(|_| Error::InvalidData)?;
         let Some((ufrag, pass)) = stun_message.split_username() else {
             tracing::warn!(
                 target: LOG_TARGET,

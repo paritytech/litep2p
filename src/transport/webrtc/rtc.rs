@@ -27,6 +27,8 @@
 //! Has no effect when built with `panic = "abort"`, or when the panic hook terminates the process
 //! instead of letting the panic unwind.
 
+use crate::transport::manager::limits::ReportLimiter;
+
 use str0m::{
     channel::{ChannelConfig, ChannelId},
     config::Fingerprint,
@@ -37,62 +39,28 @@ use std::{
     io,
     panic::{catch_unwind, resume_unwind, AssertUnwindSafe},
     sync::{Mutex, PoisonError},
-    time::{Duration, Instant},
 };
 
 /// Logging target for the file.
 const LOG_TARGET: &str = "litep2p::webrtc::rtc";
 
-/// Minimum interval between reports of `str0m` panics.
-const PANIC_REPORT_INTERVAL: Duration = Duration::from_secs(60);
-
-/// Panics of all connections.
-static PANICS: Mutex<Panics> = Mutex::new(Panics::new());
+/// Minimum interval between reports of `str0m` panics, in seconds.
+const PANIC_REPORT_INTERVAL_SECS: u64 = 60;
 
 /// Rate-limits reports of `str0m` panics, which a remote peer may cause at will.
-#[derive(Debug)]
-struct Panics {
-    /// Panics since the last report.
-    count: usize,
-    /// Time of the last report.
-    last_report: Option<Instant>,
-}
-
-impl Panics {
-    const fn new() -> Self {
-        Self {
-            count: 0,
-            last_report: None,
-        }
-    }
-
-    /// Record a panic.
-    ///
-    /// Returns the number of panics since the last report if a report is due: on the first
-    /// panic, then at most once per interval.
-    fn record_at(&mut self, now: Instant) -> Option<usize> {
-        self.count += 1;
-
-        if self.last_report.is_some_and(|last_report| {
-            now.saturating_duration_since(last_report) < PANIC_REPORT_INTERVAL
-        }) {
-            return None;
-        }
-
-        self.last_report = Some(now);
-        Some(std::mem::take(&mut self.count))
-    }
-}
+///
+/// Shared by all connections.
+static PANICS: Mutex<ReportLimiter<PANIC_REPORT_INTERVAL_SECS>> = Mutex::new(ReportLimiter::new());
 
 /// Error returned in place of a `str0m` panic.
-fn panicked() -> RtcError {
+fn panic_error() -> RtcError {
     RtcError::Io(io::Error::other("str0m panicked"))
 }
 
 /// Run `f`, converting a panic into an error.
 ///
 /// `f` must not leave anything but a discarded [`str0m::Rtc`] in an inconsistent state.
-pub(super) fn guard<T>(f: impl FnOnce() -> T) -> Result<T, RtcError> {
+pub(super) fn catch_panic<T>(f: impl FnOnce() -> T) -> Result<T, RtcError> {
     catch_unwind(AssertUnwindSafe(f)).map_err(|payload| {
         // Fuzzers must see the panic.
         if cfg!(all(feature = "fuzz", not(test))) {
@@ -104,14 +72,13 @@ pub(super) fn guard<T>(f: impl FnOnce() -> T) -> Result<T, RtcError> {
             .copied()
             .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
             .unwrap_or("unknown");
-        let panics =
-            PANICS.lock().unwrap_or_else(PoisonError::into_inner).record_at(Instant::now());
+        let panics = PANICS.lock().unwrap_or_else(PoisonError::into_inner).record();
         match panics {
             Some(panics) => tracing::error!(target: LOG_TARGET, reason, panics, "`str0m` panicked"),
             None => tracing::debug!(target: LOG_TARGET, reason, "`str0m` panicked"),
         }
 
-        panicked()
+        panic_error()
     })
 }
 
@@ -126,9 +93,9 @@ impl Rtc {
 
     /// Call into `str0m`, discarding the instance if it panics.
     fn call<T>(&mut self, f: impl FnOnce(&mut str0m::Rtc) -> T) -> Result<T, RtcError> {
-        let rtc = self.0.as_mut().ok_or_else(panicked)?;
+        let rtc = self.0.as_mut().ok_or_else(panic_error)?;
 
-        guard(|| f(rtc)).inspect_err(|_| self.0 = None)
+        catch_panic(|| f(rtc)).inspect_err(|_| self.0 = None)
     }
 
     /// Discard the instance as if `str0m` panicked.
@@ -245,6 +212,7 @@ impl DirectApi<'_> {
 mod tests {
     use super::*;
     use crate::transport::webrtc::certificate::DtlsCertificate;
+    use std::time::Instant;
     use str0m::channel::Reliability;
 
     fn rtc() -> Rtc {
@@ -269,22 +237,10 @@ mod tests {
     }
 
     #[test]
-    fn panic_reports_are_rate_limited() {
-        let mut panics = Panics::new();
-        let start = Instant::now();
-
-        assert_eq!(panics.record_at(start), Some(1));
-        assert_eq!(panics.record_at(start), None);
-        assert_eq!(panics.record_at(start + PANIC_REPORT_INTERVAL / 2), None);
-        assert_eq!(panics.record_at(start + PANIC_REPORT_INTERVAL), Some(3));
-        assert_eq!(panics.record_at(start + PANIC_REPORT_INTERVAL), None);
-    }
-
-    #[test]
-    fn guard_converts_panic_into_error() {
-        assert_eq!(guard(|| 1337).unwrap(), 1337);
-        assert!(guard::<()>(|| panic!("injected panic")).is_err());
-        assert!(guard::<()>(|| std::panic::panic_any(1337)).is_err());
+    fn catch_panic_converts_panic_into_error() {
+        assert_eq!(catch_panic(|| 1337).unwrap(), 1337);
+        assert!(catch_panic::<()>(|| panic!("injected panic")).is_err());
+        assert!(catch_panic::<()>(|| std::panic::panic_any(1337)).is_err());
     }
 
     #[test]

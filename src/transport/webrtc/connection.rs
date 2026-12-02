@@ -28,7 +28,7 @@ use crate::{
     substream::Substream,
     transport::{
         webrtc::{
-            rtc::{guard, Channel, Rtc},
+            rtc::{catch_panic, Channel, Rtc},
             schema::webrtc::message::Flag,
             socket::WebRtcSocket,
             substream::{Message, Substream as WebRtcSubstream, SubstreamHandle},
@@ -1423,8 +1423,10 @@ impl WebRtcConnection {
                 biased;
                 datagram = self.dgram_rx.recv() => match datagram {
                     Some(datagram) => {
-                        let contents = match guard(|| DatagramRecv::try_from(datagram.as_slice()))
-                            .and_then(|contents| contents.map_err(RtcError::Net))
+                        let contents = match catch_panic(|| {
+                            DatagramRecv::try_from(datagram.as_slice())
+                        })
+                        .and_then(|contents| contents.map_err(RtcError::Net))
                         {
                             Ok(contents) => contents,
                             Err(error) => {
