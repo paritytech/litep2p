@@ -209,6 +209,9 @@ fn undialable_listen_addresses_are_dropped() {
         "/ip4/224.0.0.1/tcp/30333",
         "/ip4/255.255.255.255/tcp/30333",
         "/ip6/ff02::1/tcp/30333",
+        "/ip6/::ffff:0.0.0.0/tcp/30333",
+        "/ip6/::ffff:224.0.0.1/tcp/30333",
+        "/ip6/::ffff:255.255.255.255/tcp/30333",
         "/ip4/1.1.1.1/tcp/0",
         "/ip4/1.1.1.1",
         "/tcp/30333",
@@ -357,6 +360,8 @@ fn undialable_observed_addresses_are_dropped() {
     for address in [
         "/ip4/0.0.0.0/tcp/30333",
         "/ip4/224.0.0.1/tcp/30333",
+        "/ip6/::ffff:0.0.0.0/tcp/30333",
+        "/ip6/::ffff:224.0.0.1/tcp/30333",
         "/ip4/1.1.1.1/tcp/0",
         "/ip4/1.1.1.1",
         "/dnsaddr/example.com",

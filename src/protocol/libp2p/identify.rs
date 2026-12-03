@@ -40,7 +40,7 @@ use tokio_stream::wrappers::ReceiverStream;
 
 use std::{
     collections::{hash_map::Entry, HashMap, HashSet},
-    net::{IpAddr, Ipv6Addr},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr},
     time::Duration,
 };
 
@@ -593,9 +593,10 @@ impl From<&Multiaddr> for Host {
     fn from(address: &Multiaddr) -> Self {
         match address.iter().next() {
             Some(Protocol::Ip4(ip)) => Host::Ip(ip.into()),
-            Some(Protocol::Ip6(ip)) => match ip.to_ipv4_mapped() {
-                Some(ip) => Host::Ip(ip.into()),
-                None => Host::Ip(Ipv6Addr::from(u128::from(ip) & !(u128::MAX >> 64)).into()),
+            Some(Protocol::Ip6(ip)) => match ip.to_canonical() {
+                IpAddr::V6(ip) =>
+                    Host::Ip(Ipv6Addr::from(u128::from(ip) & !(u128::MAX >> 64)).into()),
+                ip => Host::Ip(ip),
             },
             _ => Host::Dns,
         }
@@ -605,12 +606,16 @@ impl From<&Multiaddr> for Host {
 fn is_dialable(address: &Multiaddr) -> bool {
     let mut iter = address.iter();
     let valid_host = match iter.next() {
-        Some(Protocol::Ip4(ip)) => !ip.is_unspecified() && !ip.is_multicast() && !ip.is_broadcast(),
-        Some(Protocol::Ip6(ip)) => !ip.is_unspecified() && !ip.is_multicast(),
+        Some(Protocol::Ip4(ip)) => is_dialable_ip(ip.into()),
+        Some(Protocol::Ip6(ip)) => is_dialable_ip(ip.to_canonical()),
         Some(Protocol::Dns(_) | Protocol::Dns4(_) | Protocol::Dns6(_)) => true,
         _ => false,
     };
 
     valid_host
         && std::matches!(iter.next(), Some(Protocol::Tcp(port) | Protocol::Udp(port)) if port != 0)
+}
+
+fn is_dialable_ip(ip: IpAddr) -> bool {
+    !ip.is_unspecified() && !ip.is_multicast() && ip != Ipv4Addr::BROADCAST
 }
