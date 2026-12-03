@@ -384,6 +384,34 @@ fn local_dns_and_ipv6_addresses_are_all_sent() {
 }
 
 #[test]
+fn public_addresses_are_sent_in_insertion_order() {
+    let peer = PeerId::random();
+    let public = crate::addresses::PublicAddresses::new(peer);
+    let addresses: Vec<Multiaddr> = (1..=20)
+        .map(|port| format!("/ip4/1.1.1.1/tcp/{port}/p2p/{peer}"))
+        .chain((1..=40).map(|host| format!("/ip4/2.2.2.{host}/tcp/30333/p2p/{peer}")))
+        .map(|address| address.parse().unwrap())
+        .collect();
+    for address in &addresses {
+        public.add_address(address.clone()).unwrap();
+    }
+
+    let sent = local_addresses(public.get_addresses(), HashSet::new())
+        .iter()
+        .take(MAX_LISTEN_ADDRESSES)
+        .map(Multiaddr::to_vec)
+        .collect();
+
+    let expected: Vec<_> = addresses[..MAX_ADDRESSES_PER_HOST]
+        .iter()
+        .chain(&addresses[20..])
+        .take(MAX_LISTEN_ADDRESSES)
+        .cloned()
+        .collect();
+    assert_eq!(parse_listen_addresses(peer, sent), expected);
+}
+
+#[test]
 fn global_listen_addresses_are_sent_first() {
     let peer = PeerId::random();
     let global: Multiaddr = format!("/ip4/1.1.1.1/tcp/30333/p2p/{peer}").parse().unwrap();
