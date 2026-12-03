@@ -315,9 +315,13 @@ impl Identify {
         identify.encode(&mut msg).expect("`msg` to have enough capacity");
 
         self.pending_inbound.push(Box::pin(async move {
-            match tokio::time::timeout(Duration::from_secs(10), substream.send_framed(msg.into()))
-                .await
-            {
+            let response = async move {
+                substream.send_framed(msg.into()).await?;
+                substream.close().await;
+                Ok::<_, SubstreamError>(())
+            };
+
+            match tokio::time::timeout(Duration::from_secs(10), response).await {
                 Err(error) => {
                     tracing::debug!(
                         target: LOG_TARGET,
@@ -334,9 +338,7 @@ impl Identify {
                         "failed to send ipfs identify response",
                     );
                 }
-                Ok(_) => {
-                    substream.close().await;
-                }
+                Ok(Ok(())) => {}
             }
 
             peer
