@@ -252,7 +252,9 @@ fn listen_addresses_are_limited_per_host() {
             [
                 format!("/ip4/1.1.1.1/tcp/{port}"),
                 format!("/ip6/::ffff:1.1.1.1/tcp/{port}"),
-                format!("/dns/{port}.example.com/tcp/30333"),
+                format!("/ip6/2001:db8::1/tcp/{port}"),
+                format!("/dns/example.com/tcp/{port}"),
+                format!("/dns4/EXAMPLE.com./tcp/{port}/ws"),
             ]
         })
         .chain(["/ip4/2.2.2.2/tcp/30333".to_string()])
@@ -260,19 +262,41 @@ fn listen_addresses_are_limited_per_host() {
     let addresses: Vec<&str> = addresses.iter().map(String::as_str).collect();
 
     let parsed = parse_listen_addresses(PeerId::random(), raw(&addresses));
-    assert_eq!(parsed.len(), 2 * MAX_ADDRESSES_PER_HOST + 1);
+    assert_eq!(parsed.len(), 3 * MAX_ADDRESSES_PER_HOST + 1);
 }
 
 #[test]
-fn ipv6_listen_addresses_are_limited_per_prefix() {
-    let addresses: Vec<String> = (1..=10)
-        .map(|host| format!("/ip6/2001:db8:0:1::{host:x}/tcp/30333"))
-        .chain(["/ip6/2001:db8:0:2::1/tcp/30333".to_string()])
+fn ipv6_listen_addresses_in_one_prefix_are_kept() {
+    let addresses: Vec<String> = (1..=8)
+        .flat_map(|host| {
+            [
+                format!("/ip6/2001:db8:0:1::{host:x}/tcp/30333"),
+                format!("/ip6/2001:db8:0:1::{host:x}/tcp/30334/ws"),
+            ]
+        })
         .collect();
     let addresses: Vec<&str> = addresses.iter().map(String::as_str).collect();
 
     let parsed = parse_listen_addresses(PeerId::random(), raw(&addresses));
-    assert_eq!(parsed.len(), MAX_ADDRESSES_PER_HOST + 1);
+    assert_eq!(parsed.len(), addresses.len());
+}
+
+#[test]
+fn dns_listen_addresses_with_several_names_are_kept() {
+    let addresses: Vec<String> = ["a.example.com", "b.example.com", "c.example.org"]
+        .into_iter()
+        .flat_map(|name| {
+            [
+                format!("/dns/{name}/tcp/30333"),
+                format!("/dns/{name}/tcp/30334/ws"),
+                format!("/dns/{name}/tcp/443/wss"),
+            ]
+        })
+        .collect();
+    let addresses: Vec<&str> = addresses.iter().map(String::as_str).collect();
+
+    let parsed = parse_listen_addresses(PeerId::random(), raw(&addresses));
+    assert_eq!(parsed.len(), addresses.len());
 }
 
 #[test]
@@ -323,6 +347,40 @@ fn local_addresses_are_limited_per_host() {
         .iter()
         .all(|address| Host::from(address) == Host::Ip("1.1.1.1".parse().unwrap())));
     assert!(listen.iter().all(|address| parsed.contains(address)));
+}
+
+#[test]
+fn local_dns_and_ipv6_addresses_are_all_sent() {
+    let peer = PeerId::random();
+    let public: Vec<Multiaddr> = ["a.example.com", "b.example.org"]
+        .into_iter()
+        .flat_map(|name| {
+            [
+                format!("/dns/{name}/tcp/30333/p2p/{peer}"),
+                format!("/dns/{name}/tcp/30334/ws/p2p/{peer}"),
+                format!("/dns/{name}/tcp/443/wss/p2p/{peer}"),
+            ]
+        })
+        .map(|address| address.parse().unwrap())
+        .collect();
+    let listen: HashSet<Multiaddr> = (1..=4)
+        .flat_map(|host| {
+            [
+                format!("/ip6/2001:db8::{host:x}/tcp/30333/p2p/{peer}"),
+                format!("/ip6/2001:db8::{host:x}/tcp/30334/ws/p2p/{peer}"),
+            ]
+        })
+        .map(|address| address.parse().unwrap())
+        .collect();
+
+    let addresses = local_addresses(public.clone(), listen.clone());
+    assert_eq!(addresses.len(), public.len() + listen.len());
+
+    let addresses = addresses.iter().map(Multiaddr::to_vec).collect();
+    assert_eq!(
+        parse_listen_addresses(peer, addresses).len(),
+        public.len() + listen.len()
+    );
 }
 
 #[test]

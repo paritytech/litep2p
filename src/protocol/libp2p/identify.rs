@@ -40,7 +40,7 @@ use tokio_stream::wrappers::ReceiverStream;
 
 use std::{
     collections::{hash_map::Entry, HashMap, HashSet},
-    net::{IpAddr, Ipv4Addr, Ipv6Addr},
+    net::{IpAddr, Ipv4Addr},
     time::Duration,
 };
 
@@ -579,26 +579,25 @@ fn parse_observed_address(
     Some(address)
 }
 
-/// Host of a dialable address.
+/// Host of a dialable address: one IP, with IPv4-mapped IPv6 as IPv4, or one DNS name.
 ///
-/// DNS names share one host since a wildcard record can resolve any number of them to one IP,
-/// and IPv6 addresses share one host per /64 since a single machine can own the whole prefix.
+/// Nothing wider, since an honest node can have several IPv6 addresses in one /64 and several DNS
+/// names. Wildcard DNS and whole-/64 hosts are bounded by `MAX_LISTEN_ADDRESSES` instead.
 #[derive(PartialEq, Eq, Hash)]
 enum Host {
     Ip(IpAddr),
-    Dns,
+    Dns(String),
+    Other,
 }
 
 impl From<&Multiaddr> for Host {
     fn from(address: &Multiaddr) -> Self {
         match address.iter().next() {
             Some(Protocol::Ip4(ip)) => Host::Ip(ip.into()),
-            Some(Protocol::Ip6(ip)) => match ip.to_canonical() {
-                IpAddr::V6(ip) =>
-                    Host::Ip(Ipv6Addr::from(u128::from(ip) & !(u128::MAX >> 64)).into()),
-                ip => Host::Ip(ip),
-            },
-            _ => Host::Dns,
+            Some(Protocol::Ip6(ip)) => Host::Ip(ip.to_canonical()),
+            Some(Protocol::Dns(name) | Protocol::Dns4(name) | Protocol::Dns6(name)) =>
+                Host::Dns(name.trim_end_matches('.').to_ascii_lowercase()),
+            _ => Host::Other,
         }
     }
 }
