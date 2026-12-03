@@ -41,7 +41,7 @@ use tokio_stream::wrappers::ReceiverStream;
 use std::{
     collections::{hash_map::Entry, HashMap, HashSet},
     net::{IpAddr, Ipv4Addr},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 #[cfg(test)]
@@ -71,6 +71,10 @@ const MAX_ADDRESSES_PER_HOST: usize = 4;
 
 /// One identify request per connection, and a peer has at most two connections.
 const MAX_INBOUND_PER_PEER: usize = 2;
+
+/// Peers identify once per connection and rust-libp2p re-identifies every 5 minutes, so a peer
+/// sending more than `MAX_INBOUND_PER_PEER` requests within this window is looping.
+const INBOUND_WINDOW: Duration = Duration::from_secs(10);
 
 mod identify_schema {
     include!(concat!(env!("OUT_DIR"), "/identify.rs"));
@@ -168,6 +172,16 @@ struct IdentifyResponse {
     observed_address: Option<Multiaddr>,
 }
 
+/// Inbound requests of a peer, kept while it's connected or a response is pending.
+#[derive(Default)]
+struct InboundRequests {
+    /// Responses being sent.
+    pending: usize,
+
+    /// When the requests of the last `INBOUND_WINDOW` were accepted.
+    accepted: Vec<Instant>,
+}
+
 pub(crate) struct Identify {
     // Connection service.
     service: TransportService,
@@ -196,8 +210,8 @@ pub(crate) struct Identify {
     /// Pending inbound substreams.
     pending_inbound: FuturesStream<BoxFuture<'static, PeerId>>,
 
-    /// Number of pending inbound substreams per peer.
-    pending_inbound_per_peer: HashMap<PeerId, usize>,
+    /// Inbound requests per peer.
+    inbound_per_peer: HashMap<PeerId, InboundRequests>,
 }
 
 impl Identify {
@@ -217,7 +231,7 @@ impl Identify {
             protocol_version: config.protocol_version,
             user_agent: config.user_agent.unwrap_or(DEFAULT_AGENT.to_string()),
             pending_inbound: FuturesStream::new(),
-            pending_inbound_per_peer: HashMap::new(),
+            inbound_per_peer: HashMap::new(),
             pending_outbound: FuturesStream::new(),
         }
     }
@@ -226,8 +240,8 @@ impl Identify {
     fn on_connection_established(&mut self, peer: PeerId, endpoint: Endpoint) -> crate::Result<()> {
         tracing::trace!(target: LOG_TARGET, ?peer, ?endpoint, "connection established");
 
-        self.service.open_substream(peer)?;
         self.peers.insert(peer, endpoint);
+        self.service.open_substream(peer)?;
 
         Ok(())
     }
@@ -237,6 +251,28 @@ impl Identify {
         tracing::trace!(target: LOG_TARGET, ?peer, "connection closed");
 
         self.peers.remove(&peer);
+
+        // A reconnecting peer identifies again and must be answered.
+        if let Entry::Occupied(mut inbound) = self.inbound_per_peer.entry(peer) {
+            inbound.get_mut().accepted.clear();
+            if inbound.get().pending == 0 {
+                inbound.remove();
+            }
+        }
+    }
+
+    /// Accept an inbound request unless the peer has too many pending or recent ones.
+    fn accept_inbound(&mut self, peer: PeerId, now: Instant) -> bool {
+        let inbound = self.inbound_per_peer.entry(peer).or_default();
+        inbound.accepted.retain(|at| now.duration_since(*at) < INBOUND_WINDOW);
+
+        if inbound.pending.max(inbound.accepted.len()) >= MAX_INBOUND_PER_PEER {
+            return false;
+        }
+
+        inbound.pending += 1;
+        inbound.accepted.push(now);
+        true
     }
 
     /// Inbound substream opened.
@@ -253,16 +289,14 @@ impl Identify {
             "inbound substream opened"
         );
 
-        let pending = self.pending_inbound_per_peer.entry(peer).or_default();
-        if *pending >= MAX_INBOUND_PER_PEER {
+        if !self.accept_inbound(peer, Instant::now()) {
             tracing::debug!(
                 target: LOG_TARGET,
                 ?peer,
-                "too many pending inbound identify requests, dropping substream",
+                "too many inbound identify requests, dropping substream",
             );
             return;
         }
-        *pending += 1;
 
         let observed_addr = match self.peers.get(&peer) {
             Some(endpoint) => Some(endpoint.address().to_vec()),
@@ -347,10 +381,10 @@ impl Identify {
 
     /// Inbound substream finished.
     fn on_inbound_finished(&mut self, peer: PeerId) {
-        if let Entry::Occupied(mut pending) = self.pending_inbound_per_peer.entry(peer) {
-            *pending.get_mut() -= 1;
-            if *pending.get() == 0 {
-                pending.remove();
+        if let Entry::Occupied(mut inbound) = self.inbound_per_peer.entry(peer) {
+            inbound.get_mut().pending -= 1;
+            if inbound.get().pending == 0 && !self.peers.contains_key(&peer) {
+                inbound.remove();
             }
         }
     }

@@ -473,8 +473,7 @@ fn undialable_observed_addresses_are_dropped() {
     );
 }
 
-#[tokio::test]
-async fn pending_inbound_requests_are_limited_per_peer() {
+fn inbound_identify() -> Identify {
     let manager = TransportManagerBuilder::new().build();
     let keypair = crate::crypto::ed25519::Keypair::generate();
     let (service, _tx) = TransportService::new(
@@ -488,33 +487,75 @@ async fn pending_inbound_requests_are_limited_per_peer() {
     );
     let (mut config, _events) = Config::new("1.0.0".to_string(), None);
     config.public = Some(PublicKey::Ed25519(keypair.public()));
-    let mut identify = Identify::new(service, config);
+    Identify::new(service, config)
+}
 
-    fn open(identify: &mut Identify, peer: PeerId) {
-        let mut substream = MockSubstream::new();
-        substream.expect_poll_ready().returning(|_| Poll::Ready(Ok(())));
-        substream.expect_start_send().returning(|_| Ok(()));
-        substream.expect_poll_flush().returning(|_| Poll::Ready(Ok(())));
-        substream.expect_poll_close().returning(|_| Poll::Ready(Ok(())));
-        let substream = Substream::new_mock(peer, SubstreamId::from(0usize), Box::new(substream));
-        identify.on_inbound_substream(peer, ProtocolName::from(PROTOCOL_NAME), substream);
-    }
+fn open_inbound(identify: &mut Identify, peer: PeerId) {
+    let mut substream = MockSubstream::new();
+    substream.expect_poll_ready().returning(|_| Poll::Ready(Ok(())));
+    substream.expect_start_send().returning(|_| Ok(()));
+    substream.expect_poll_flush().returning(|_| Poll::Ready(Ok(())));
+    substream.expect_poll_close().returning(|_| Poll::Ready(Ok(())));
+    let substream = Substream::new_mock(peer, SubstreamId::from(0usize), Box::new(substream));
+    identify.on_inbound_substream(peer, ProtocolName::from(PROTOCOL_NAME), substream);
+}
+
+#[tokio::test]
+async fn pending_inbound_requests_are_limited_per_peer() {
+    let mut identify = inbound_identify();
 
     let peer = PeerId::random();
     for _ in 0..=MAX_INBOUND_PER_PEER {
-        open(&mut identify, peer);
+        open_inbound(&mut identify, peer);
     }
     assert_eq!(identify.pending_inbound.len(), MAX_INBOUND_PER_PEER);
 
-    open(&mut identify, PeerId::random());
+    open_inbound(&mut identify, PeerId::random());
     assert_eq!(identify.pending_inbound.len(), MAX_INBOUND_PER_PEER + 1);
 
     for _ in 0..=MAX_INBOUND_PER_PEER {
         let peer = identify.pending_inbound.next().await.unwrap();
         identify.on_inbound_finished(peer);
     }
-    assert!(identify.pending_inbound_per_peer.is_empty());
+    assert!(identify.inbound_per_peer.is_empty());
 
-    open(&mut identify, peer);
+    open_inbound(&mut identify, peer);
     assert_eq!(identify.pending_inbound.len(), 1);
+}
+
+#[tokio::test]
+async fn inbound_requests_are_rate_limited_per_peer() {
+    let mut identify = inbound_identify();
+    let peer = PeerId::random();
+    let endpoint = Endpoint::listener(
+        "/ip4/1.1.1.1/tcp/1".parse().unwrap(),
+        crate::types::ConnectionId::from(0usize),
+    );
+    identify.peers.insert(peer, endpoint.clone());
+
+    // A peer that reads each response and opens the next substream is cut off.
+    for _ in 0..MAX_INBOUND_PER_PEER {
+        open_inbound(&mut identify, peer);
+        let peer = identify.pending_inbound.next().await.unwrap();
+        identify.on_inbound_finished(peer);
+    }
+    open_inbound(&mut identify, peer);
+    assert!(identify.pending_inbound.is_empty());
+
+    let later = Instant::now() + INBOUND_WINDOW;
+    for _ in 0..MAX_INBOUND_PER_PEER {
+        assert!(identify.accept_inbound(peer, later));
+        identify.on_inbound_finished(peer);
+    }
+    assert!(!identify.accept_inbound(peer, later));
+
+    // A reconnecting peer is answered again.
+    identify.on_connection_closed(peer);
+    assert!(identify.inbound_per_peer.is_empty());
+
+    identify.peers.insert(peer, endpoint);
+    for _ in 0..MAX_INBOUND_PER_PEER {
+        open_inbound(&mut identify, peer);
+    }
+    assert_eq!(identify.pending_inbound.len(), MAX_INBOUND_PER_PEER);
 }
