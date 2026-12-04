@@ -127,6 +127,7 @@ impl PeerContext {
 /// Main Kademlia object.
 pub(crate) struct Kademlia {
     /// Transport service.
+    // Must precede `event_tx`: names are unregistered before `KademliaHandle::shutdown` returns.
     service: TransportService,
 
     /// Local Kademlia key.
@@ -238,7 +239,8 @@ impl Kademlia {
             return;
         };
 
-        // Defensive: keep any substreams already tracked for the peer instead of dropping them.
+        // A runtime instance learns about existing connections before the queued event arrives and
+        // may have already opened substreams to the peer.
         let mut context = self.peers.remove(&peer).unwrap_or_default();
 
         for action in actions {
@@ -1056,6 +1058,15 @@ impl Kademlia {
 
     /// [`Kademlia`] event loop.
     pub async fn run(mut self) -> crate::Result<()> {
+        let result = self.event_loop().await;
+
+        // `KademliaHandle::shutdown` returns once `event_tx` is dropped, so unregister first
+        drop(self.service);
+        drop(self.event_tx);
+        result
+    }
+
+    async fn event_loop(&mut self) -> crate::Result<()> {
         tracing::debug!(target: LOG_TARGET, "starting kademlia event loop");
 
         loop {
@@ -1467,7 +1478,11 @@ mod tests {
         ConnectionId,
     };
     use multiaddr::Protocol;
-    use std::{collections::VecDeque, str::FromStr, task::Poll};
+    use std::{
+        collections::{HashSet, VecDeque},
+        str::FromStr,
+        task::Poll,
+    };
     use tokio::sync::mpsc::channel;
 
     #[allow(unused)]
@@ -2242,6 +2257,42 @@ mod tests {
             }
         }
         assert_eq!(routing_table_updates, vec![vec![responder_peer]]);
+    }
+
+    #[tokio::test]
+    async fn connection_reported_after_substream_opened_drains_pending_dials() {
+        let (mut kademlia, _context, _manager) = make_kademlia();
+        let peer = PeerId::random();
+        let (connection_tx, _connection_rx) = channel(64);
+        let connection_id = ConnectionId::from(0usize);
+
+        kademlia.service.on_existing_connection(
+            peer,
+            Endpoint::listener(Multiaddr::empty(), connection_id),
+            ConnectionHandle::new(connection_id, connection_tx),
+        );
+        kademlia
+            .open_substream_or_dial(peer, PeerAction::SendFindNode(QueryId(0)), None)
+            .unwrap();
+        kademlia.pending_dials.insert(peer, vec![PeerAction::SendFindNode(QueryId(1))]);
+
+        let Some(TransportEvent::ConnectionEstablished {
+            peer: connected,
+            endpoint,
+        }) = kademlia.service.next().await
+        else {
+            panic!("expected queued `ConnectionEstablished`");
+        };
+        kademlia.on_connection_established(connected, endpoint);
+
+        assert!(kademlia.pending_dials.is_empty());
+        let queries: HashSet<_> = kademlia.peers[&peer]
+            .pending_actions
+            .values()
+            .map(PeerAction::query_id)
+            .collect();
+        assert_eq!(queries, HashSet::from([QueryId(0), QueryId(1)]));
+        assert_eq!(kademlia.pending_substreams.len(), 2);
     }
 
     #[tokio::test]
