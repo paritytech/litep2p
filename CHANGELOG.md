@@ -7,26 +7,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [0.18.0] - 2026-12-04
 
+This release includes multiple security fixes, hardening the WebRTC transport in particular. It is a semver-breaking release due to the removal of `TransportService::unregister_protocol()` (protocols are now unregistered automatically when `TransportService` is dropped) and the new public field `connection_open_timeout` in `transport::webrtc::config::Config`. Concurrent inbound connection openings are now limited to 256 per transport by default, configurable via `ConnectionLimitsConfig::max_pending_incoming_connections()`.
+
+### Changed
+
 - webrtc/connection: Cap the number of channels per connection  ([#716](https://github.com/paritytech/litep2p/pull/716))
+- get_providers: Merge providers by peer and bound their addresses  ([#710](https://github.com/paritytech/litep2p/pull/710))
+- transports: Limit concurrent inbound openings  ([#702](https://github.com/paritytech/litep2p/pull/702))
+- webrtc: Introduce connection opening deadline  ([#693](https://github.com/paritytech/litep2p/pull/693))
+- protocols: Unregister protocols when `TransportService` is dropped  ([#691](https://github.com/paritytech/litep2p/pull/691))
+
+### Fixed
+
 - kad/get_record: Ignore records for another key  ([#707](https://github.com/paritytech/litep2p/pull/707))
 - kad: Fail the query when a peer answers it with ADD_PROVIDER  ([#705](https://github.com/paritytech/litep2p/pull/705))
 - kad: Find node counts a timed-out peer once towards parallelism  ([#708](https://github.com/paritytech/litep2p/pull/708))
 - kad: Drop pending substreams of a disconnected peer  ([#709](https://github.com/paritytech/litep2p/pull/709))
-- get_providers: Merge providers by peer and bound their addresses  ([#710](https://github.com/paritytech/litep2p/pull/710))
 - webrtc: Contain `str0m` panics to a single connection  ([#703](https://github.com/paritytech/litep2p/pull/703))
 - kad: Stop `GET_PROVIDERS` and `GET_VALUE` once the closest peers have responded  ([#711](https://github.com/paritytech/litep2p/pull/711))
 - kad: Fail the query when a peer's response doesn't decode  ([#706](https://github.com/paritytech/litep2p/pull/706))
-- tests: Listen on wildcard addresses in connection timeout tests  ([#714](https://github.com/paritytech/litep2p/pull/714))
 - yamux/control: Keep driving the connection while an outbound open waits for ACKs  ([#694](https://github.com/paritytech/litep2p/pull/694))
 - kad/fix: Do not stall Kademlia event loop on remote events  ([#698](https://github.com/paritytech/litep2p/pull/698))
 - transport_service: Only clear the secondary connection when its ID matches  ([#696](https://github.com/paritytech/litep2p/pull/696))
 - kad: Fail PUT_VALUE and ADD_PROVIDER targets whose substream can't be opened  ([#700](https://github.com/paritytech/litep2p/pull/700))
 - kad: Deduplicate target peers of `put_record_to_peers`  ([#701](https://github.com/paritytech/litep2p/pull/701))
-- transports: Limit concurrent inbound openings  ([#702](https://github.com/paritytech/litep2p/pull/702))
 - kad: Track substreams opened after dialing a peer  ([#699](https://github.com/paritytech/litep2p/pull/699))
-- webrtc: Introduce connection opening deadline  ([#693](https://github.com/paritytech/litep2p/pull/693))
-- ci: Reinstall stable instead of updating the image's toolchain in place  ([#695](https://github.com/paritytech/litep2p/pull/695))
-- protocols: Unregister protocols when `TransportService` is dropped  ([#691](https://github.com/paritytech/litep2p/pull/691))
 - req_resp: Don't block protocol on stream closing  ([#689](https://github.com/paritytech/litep2p/pull/689))
 - request_response: Time out reading inbound requests  ([#683](https://github.com/paritytech/litep2p/pull/683))
 
