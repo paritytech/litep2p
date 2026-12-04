@@ -1349,6 +1349,35 @@ mod tests {
         }
     }
 
+    fn dtls_record(epoch: u16, len: usize) -> Vec<u8> {
+        let mut record = vec![0x17, 0xfe, 0xfd];
+        record.extend_from_slice(&epoch.to_be_bytes());
+        record.extend_from_slice(&[0xff; 6]);
+        record.extend_from_slice(&(len as u16).to_be_bytes());
+        record.resize(13 + len, 0x41);
+        record
+    }
+
+    #[test]
+    fn short_encrypted_dtls_records_are_not_forwardable() {
+        for len in 0..24 {
+            assert!(
+                !is_forwardable(&dtls_record(1, len)),
+                "{len}-byte encrypted record should not be forwardable"
+            );
+        }
+        assert!(is_forwardable(&dtls_record(1, 24)));
+        // Change cipher spec, sent before the keys are in use.
+        assert!(is_forwardable(&dtls_record(0, 1)));
+
+        let mut datagram = dtls_record(0, 1);
+        datagram.extend(dtls_record(1, 24));
+        assert!(is_forwardable(&datagram));
+
+        datagram.extend(dtls_record(1, 1));
+        assert!(!is_forwardable(&datagram));
+    }
+
     #[test]
     fn rtp_rtcp_and_unknown_datagrams_are_not_forwardable() {
         // RTP/RTCP, and the gaps between the STUN, DTLS and RTP/RTCP ranges. Length never
