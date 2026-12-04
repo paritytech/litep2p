@@ -458,6 +458,50 @@ mod tests {
         ));
     }
 
+    /// Anyone can spoof a datagram from the peer's address, so one that fails to parse must not
+    /// close the connection.
+    #[tokio::test]
+    async fn unparsable_datagram_keeps_connection_open() {
+        use crate::transport::manager::TransportManagerEvent;
+
+        let FuzzConnection {
+            connection,
+            _dgram_tx: dgram_tx,
+            mut mgr_rx,
+            ..
+        } = FuzzConnection::new(protocols()).await.expect("scaffold to build");
+
+        // Both are classified as STUN by their first byte. The first lacks the magic cookie, the
+        // second has it but declares a body the datagram does not carry.
+        let mut bad_length = vec![0u8; 20];
+        bad_length[3] = 1;
+        bad_length[4..8].copy_from_slice(&[0x21, 0x12, 0xA4, 0x42]);
+        dgram_tx.send(vec![0u8; 20]).await.unwrap();
+        dgram_tx.send(bad_length).await.unwrap();
+
+        let event_loop = tokio::spawn(connection.run_event_loop());
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while dgram_tx.capacity() < dgram_tx.max_capacity() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("datagrams to be read");
+
+        assert!(!event_loop.is_finished());
+        assert!(mgr_rx.try_recv().is_err());
+
+        drop(dgram_tx);
+        tokio::time::timeout(std::time::Duration::from_secs(5), event_loop)
+            .await
+            .expect("event loop to exit")
+            .unwrap();
+        assert!(matches!(
+            mgr_rx.try_recv(),
+            Ok(TransportManagerEvent::ConnectionClosed { .. })
+        ));
+    }
+
     /// Polling the handle set must survive the `swap_remove` reordering a close triggers, without
     /// tripping the `insert` assert or the `poll_next` index walk.
     #[tokio::test]
