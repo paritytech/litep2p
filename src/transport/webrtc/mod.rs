@@ -900,8 +900,7 @@ fn is_stun_packet(bytes: &[u8]) -> bool {
 /// STUN is `byte0 < 2` with a full 20-byte header,
 /// DTLS is `byte0` in `20..=63`.
 ///
-/// A datagram that passes this filter but that str0m then rejects
-/// closes the connection which would tear down a live peer.
+/// A STUN datagram passing this filter can still fail to parse, the connection drops it.
 fn is_forwardable(bytes: &[u8]) -> bool {
     match bytes.first().copied() {
         // STUN messages always carry a 20-byte header,
@@ -1311,8 +1310,7 @@ mod tests {
     #[test]
     fn truncated_stun_datagrams_are_not_forwardable() {
         // str0m only classifies `byte0 < 2` as STUN once the 20-byte header is complete, and
-        // errors otherwise. Forwarding these would let a spoofed datagram close a live
-        // connection, so they must be dropped here.
+        // errors otherwise.
         for len in 0..20 {
             assert!(
                 !is_forwardable(&stun_datagram(len)),
