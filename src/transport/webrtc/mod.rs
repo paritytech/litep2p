@@ -417,7 +417,7 @@ impl WebRtcTransport {
                 ?addrs,
                 first_byte = buffer.first().copied(),
                 len = buffer.len(),
-                "dropping non-STUN/DTLS datagram",
+                "dropping invalid datagram",
             );
 
             return Ok(false);
@@ -906,9 +906,35 @@ fn is_forwardable(bytes: &[u8]) -> bool {
         // STUN messages always carry a 20-byte header,
         // shorter ones are rejected by str0m.
         Some(0..=1) => bytes.len() >= 20,
-        Some(20..=63) => true,
+        Some(20..=63) => !has_short_encrypted_record(bytes),
         _ => false,
     }
+}
+
+/// Check whether a DTLS datagram carries an encrypted record shorter than any cipher
+/// str0m negotiates can produce.
+///
+/// OpenSSL fails the whole DTLS session on such a record instead of discarding it,
+/// so a single spoofed datagram would close the connection.
+fn has_short_encrypted_record(mut bytes: &[u8]) -> bool {
+    // Content type, version, epoch, sequence number and length.
+    const HEADER_LEN: usize = 13;
+    // AES-GCM explicit nonce and tag, CBC records are always longer.
+    const MIN_ENCRYPTED_LEN: usize = 24;
+
+    while bytes.len() >= HEADER_LEN {
+        let epoch = u16::from_be_bytes([bytes[3], bytes[4]]);
+        let len = u16::from_be_bytes([bytes[11], bytes[12]]) as usize;
+
+        // Epoch 0 records are sent before the keys are negotiated and are not encrypted.
+        if epoch != 0 && len < MIN_ENCRYPTED_LEN {
+            return true;
+        }
+
+        bytes = bytes.get(HEADER_LEN + len..).unwrap_or_default();
+    }
+
+    false
 }
 
 #[cfg(test)]
