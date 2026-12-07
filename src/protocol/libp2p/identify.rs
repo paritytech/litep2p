@@ -641,7 +641,9 @@ fn is_dialable(address: &Multiaddr) -> bool {
     let valid_host = match iter.next() {
         Some(Protocol::Ip4(ip)) => is_dialable_ip(ip.into()),
         Some(Protocol::Ip6(ip)) => is_dialable_ip(ip.to_canonical()),
-        Some(Protocol::Dns(_) | Protocol::Dns4(_) | Protocol::Dns6(_)) => true,
+        // The resolver returns an IP literal as is, bypassing the IP checks and the per-host limit.
+        Some(Protocol::Dns(name) | Protocol::Dns4(name) | Protocol::Dns6(name)) =>
+            name.trim_end_matches('.').parse::<IpAddr>().is_err(),
         _ => false,
     };
 

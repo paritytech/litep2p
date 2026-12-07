@@ -216,6 +216,10 @@ fn undialable_listen_addresses_are_dropped() {
         "/ip4/1.1.1.1",
         "/tcp/30333",
         "/dnsaddr/example.com",
+        "/dns/1.1.1.1/tcp/30333",
+        "/dns4/0.0.0.0/tcp/30333",
+        "/dns6/::1/tcp/30333",
+        "/dns/0:0::1./tcp/30333",
     ]);
     let peer = PeerId::random();
     let other = PeerId::random();
@@ -451,6 +455,8 @@ fn undialable_observed_addresses_are_dropped() {
         "/ip4/1.1.1.1/tcp/0",
         "/ip4/1.1.1.1",
         "/dnsaddr/example.com",
+        "/dns/1.1.1.1/tcp/30333",
+        "/dns6/::/tcp/30333",
         &format!("/p2p/{local_peer_id}"),
         &format!("/ip4/1.1.1.1/tcp/30333/p2p/{peer}"),
     ] {
