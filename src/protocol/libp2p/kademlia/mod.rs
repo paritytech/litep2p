@@ -2453,4 +2453,70 @@ mod tests {
             action => panic!("unexpected action: {action:?}"),
         }
     }
+
+    #[tokio::test]
+    async fn referred_addresses_dont_overflow_find_node_response() {
+        let (mut kademlia, _context, _manager) = make_kademlia();
+
+        let honest = PeerId::random();
+        let fat = |ports: std::ops::Range<u16>| {
+            let host = "a".repeat(2300);
+            ports
+                .map(|port| Multiaddr::from_str(&format!("/dns/{host}/tcp/{port}")).unwrap())
+                .collect::<Vec<_>>()
+        };
+        let real = Multiaddr::from_str("/ip4/1.1.1.1/tcp/30333").unwrap();
+
+        for addresses in [[vec![real.clone()], fat(0..32)].concat(), fat(32..64)] {
+            kademlia.insert_proven_server(&KademliaPeer::new(
+                honest,
+                addresses,
+                ConnectionType::NotConnected,
+            ));
+        }
+        for _ in 0..19 {
+            kademlia.routing_table.add_known_peer(
+                PeerId::random(),
+                vec![real.clone()],
+                ConnectionType::NotConnected,
+            );
+        }
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut substream = MockSubstream::new();
+        substream.expect_poll_ready().times(1).return_once(|_| Poll::Ready(Ok(())));
+        substream.expect_start_send().times(1).return_once(move |response| {
+            tx.send(response).unwrap();
+            Ok(())
+        });
+        substream.expect_poll_flush().times(1).return_once(|_| Poll::Ready(Ok(())));
+
+        let requester = PeerId::random();
+        kademlia
+            .on_message_received(
+                requester,
+                None,
+                BytesMut::from(&KademliaMessage::find_node(honest.to_bytes())[..]),
+                Substream::new_mock(requester, SubstreamId::from(0usize), Box::new(substream)),
+            )
+            .await
+            .unwrap();
+        assert!(std::matches!(
+            kademlia.executor.next().await,
+            Some(QueryContext {
+                result: QueryResult::SendSuccess { .. },
+                ..
+            })
+        ));
+
+        let response = rx.try_recv().unwrap();
+        assert!(response.len() <= kademlia.max_message_size);
+        match KademliaMessage::from_bytes(BytesMut::from(&response[..]), 20) {
+            Some(KademliaMessage::FindNode { peers, .. }) => {
+                assert_eq!(peers.len(), 20);
+                assert_eq!(peers[0].peer, honest);
+            }
+            message => panic!("unexpected message: {message:?}"),
+        }
+    }
 }
