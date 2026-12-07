@@ -69,8 +69,9 @@ const MAX_LISTEN_ADDRESSES: usize = 30;
 /// Bounds how many of our dials a peer can direct at a single host.
 const MAX_ADDRESSES_PER_HOST: usize = 4;
 
-/// One identify request per connection, and a peer has at most two connections.
-const MAX_INBOUND_PER_PEER: usize = 2;
+/// litep2p identifies once per connected peer, rust-libp2p once per connection: at most two
+/// connections, plus one replacing a closed primary without a `ConnectionClosed`.
+const MAX_INBOUND_PER_PEER: usize = 3;
 
 /// Peers identify once per connection and rust-libp2p re-identifies every 5 minutes, so a peer
 /// sending more than `MAX_INBOUND_PER_PEER` requests within this window is looping.

@@ -565,3 +565,23 @@ async fn inbound_requests_are_rate_limited_per_peer() {
     }
     assert_eq!(identify.pending_inbound.len(), MAX_INBOUND_PER_PEER);
 }
+
+#[tokio::test]
+async fn replacement_connection_is_answered() {
+    let mut identify = inbound_identify();
+    let peer = PeerId::random();
+    let endpoint = Endpoint::listener(
+        "/ip4/1.1.1.1/tcp/1".parse().unwrap(),
+        crate::types::ConnectionId::from(0usize),
+    );
+    identify.peers.insert(peer, endpoint);
+
+    // Connections A and B identify, A closes and B is promoted without a `ConnectionClosed`,
+    // then connection C identifies.
+    for _ in 0..3 {
+        open_inbound(&mut identify, peer);
+        assert_eq!(identify.pending_inbound.len(), 1);
+        let peer = identify.pending_inbound.next().await.unwrap();
+        identify.on_inbound_finished(peer);
+    }
+}
