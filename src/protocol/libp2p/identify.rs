@@ -339,6 +339,15 @@ impl Identify {
             && identify.listen_addrs.pop().is_some()
         {}
 
+        if identify.encoded_len() > IDENTIFY_PAYLOAD_SIZE {
+            tracing::warn!(
+                target: LOG_TARGET,
+                ?peer,
+                size = identify.encoded_len(),
+                "identify response exceeds the payload size without listen addresses",
+            );
+        }
+
         tracing::trace!(
             target: LOG_TARGET,
             ?peer,
