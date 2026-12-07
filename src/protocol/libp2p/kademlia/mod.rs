@@ -150,6 +150,9 @@ pub(crate) struct Kademlia {
     /// Replication factor.
     replication_factor: usize,
 
+    /// Maximum size of a message.
+    max_message_size: usize,
+
     /// Record store.
     store: MemoryStore,
 
@@ -215,6 +218,7 @@ impl Kademlia {
             record_ttl: config.record_ttl,
             remote_address_mode: config.remote_address_mode,
             replication_factor: config.replication_factor,
+            max_message_size: config.max_message_size,
             engine: QueryEngine::new(local_peer_id, config.replication_factor, PARALLELISM_FACTOR),
         }
     }
@@ -462,6 +466,17 @@ impl Kademlia {
         }
     }
 
+    /// Send `response` to an inbound request, or drop the substream if it didn't fit into a
+    /// message.
+    fn send_response(&mut self, peer: PeerId, response: Option<Vec<u8>>, substream: Substream) {
+        let Some(response) = response else {
+            tracing::debug!(target: LOG_TARGET, ?peer, "response exceeds the maximum message size");
+            return;
+        };
+
+        self.executor.send_message(peer, None, response.into(), substream);
+    }
+
     /// Handle received message.
     async fn on_message_received(
         &mut self,
@@ -515,12 +530,13 @@ impl Kademlia {
                             "handle `FIND_NODE` request",
                         );
 
-                        let message = KademliaMessage::find_node_response(
+                        let response = KademliaMessage::find_node_response(
                             &target,
                             self.routing_table
                                 .closest(&Key::new(target.as_ref()), self.replication_factor),
+                            self.max_message_size,
                         );
-                        self.executor.send_message(peer, None, message.into(), substream);
+                        self.send_response(peer, response, substream);
                     }
                 }
             }
@@ -607,9 +623,13 @@ impl Kademlia {
                             .routing_table
                             .closest(&Key::new(key.as_ref()), self.replication_factor);
 
-                        let message =
-                            KademliaMessage::get_value_response(key, closest_peers, value);
-                        self.executor.send_message(peer, None, message.into(), substream);
+                        let response = KademliaMessage::get_value_response(
+                            key,
+                            closest_peers,
+                            value,
+                            self.max_message_size,
+                        );
+                        self.send_response(peer, response, substream);
                     }
                     (None, None) => tracing::debug!(
                         target: LOG_TARGET,
@@ -736,9 +756,12 @@ impl Kademlia {
                             .routing_table
                             .closest(&Key::new(key.as_ref()), self.replication_factor);
 
-                        let message =
-                            KademliaMessage::get_providers_response(providers, &closer_peers);
-                        self.executor.send_message(peer, None, message.into(), substream);
+                        let response = KademliaMessage::get_providers_response(
+                            providers,
+                            &closer_peers,
+                            self.max_message_size,
+                        );
+                        self.send_response(peer, response, substream);
                     }
                     (None, None) => tracing::debug!(
                         target: LOG_TARGET,
@@ -1507,6 +1530,7 @@ mod tests {
             known_peers: HashMap::new(),
             codec: ProtocolCodec::UnsignedVarint(Some(70 * 1024)),
             replication_factor: 20usize,
+            max_message_size: 70 * 1024,
             update_mode: RoutingTableUpdateMode::Automatic,
             mode,
             validation_mode: IncomingRecordValidationMode::Automatic,
@@ -1914,8 +1938,12 @@ mod tests {
         let responder = PeerId::random();
         let mut substream = MockSubstream::new();
         substream.expect_poll_close().times(1).return_once(|_| Poll::Ready(Ok(())));
-        let message =
-            KademliaMessage::find_node_response(PeerId::random().to_bytes(), vec![private, public]);
+        let message = KademliaMessage::find_node_response(
+            PeerId::random().to_bytes(),
+            vec![private, public],
+            usize::MAX,
+        )
+        .unwrap();
         kademlia
             .on_message_received(
                 responder,
@@ -2170,8 +2198,9 @@ mod tests {
                         vec![address],
                         ConnectionType::NotConnected,
                     )],
+                    usize::MAX,
                 )
-                .to_vec(),
+                .unwrap(),
             ),
         ];
 
@@ -2215,7 +2244,9 @@ mod tests {
         let attacker = PeerId::random();
         let record = Record::new(RecordKey::from(vec![1, 2, 3]), vec![4, 5, 6]);
         let flood = KademliaMessage::put_value(record).to_vec();
-        let response = KademliaMessage::find_node_response(PeerId::random().to_bytes(), vec![]);
+        let response =
+            KademliaMessage::find_node_response(PeerId::random().to_bytes(), vec![], usize::MAX)
+                .unwrap();
         let messages =
             std::iter::repeat_n((attacker, None, flood), kademlia.event_tx.max_capacity()).chain(
                 std::iter::once((responder_peer, Some(QueryId(0)), response.to_vec())),
