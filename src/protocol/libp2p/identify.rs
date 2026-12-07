@@ -69,6 +69,9 @@ const MAX_LISTEN_ADDRESSES: usize = 30;
 /// Bounds how many of our dials a peer can direct at a single host.
 const MAX_ADDRESSES_PER_HOST: usize = 4;
 
+/// Wildcard DNS maps any name to any IP, so DNS names also share one budget.
+const MAX_DNS_ADDRESSES: usize = 2 * MAX_ADDRESSES_PER_HOST;
+
 /// litep2p identifies once per connected peer, rust-libp2p once per connection: at most two
 /// connections, plus one replacing a closed primary without a `ConnectionClosed`.
 const MAX_INBOUND_PER_PEER: usize = 3;
@@ -538,6 +541,7 @@ fn local_addresses(public: Vec<Multiaddr>, listen: HashSet<Multiaddr>) -> Vec<Mu
 fn parse_listen_addresses(peer: PeerId, addresses: Vec<Vec<u8>>) -> Vec<Multiaddr> {
     let mut seen = HashSet::new();
     let mut per_host = HashMap::<Host, usize>::new();
+    let mut dns = 0;
 
     addresses
         .into_iter()
@@ -552,6 +556,22 @@ fn parse_listen_addresses(peer: PeerId, addresses: Vec<Vec<u8>>) -> Vec<Multiadd
                     ?peer,
                     ?address,
                     "peer identified provided too many listen addresses for one host",
+                );
+                return false;
+            }
+            true
+        })
+        .filter(|address| {
+            if !std::matches!(Host::from(address), Host::Dns(_)) {
+                return true;
+            }
+            dns += 1;
+            if dns > MAX_DNS_ADDRESSES {
+                tracing::debug!(
+                    target: LOG_TARGET,
+                    ?peer,
+                    ?address,
+                    "peer identified provided too many DNS listen addresses",
                 );
                 return false;
             }
@@ -626,7 +646,8 @@ fn parse_observed_address(
 /// Host of a dialable address: one IP, with IPv4-mapped IPv6 as IPv4, or one DNS name.
 ///
 /// Nothing wider, since an honest node can have several IPv6 addresses in one /64 and several DNS
-/// names. Wildcard DNS and whole-/64 hosts are bounded by `MAX_LISTEN_ADDRESSES` instead.
+/// names. Names are resolved only when dialed, so the per-host limit binds IP literals; DNS names
+/// are bounded by `MAX_DNS_ADDRESSES` and whole-/64 hosts by `MAX_LISTEN_ADDRESSES`.
 #[derive(PartialEq, Eq, Hash)]
 enum Host {
     Ip(IpAddr),

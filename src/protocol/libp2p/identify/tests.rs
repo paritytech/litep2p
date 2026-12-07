@@ -293,14 +293,30 @@ fn dns_listen_addresses_with_several_names_are_kept() {
             [
                 format!("/dns/{name}/tcp/30333"),
                 format!("/dns/{name}/tcp/30334/ws"),
-                format!("/dns/{name}/tcp/443/wss"),
             ]
         })
+        .chain(["/dns/a.example.com/tcp/443/wss".to_string()])
         .collect();
     let addresses: Vec<&str> = addresses.iter().map(String::as_str).collect();
 
     let parsed = parse_listen_addresses(PeerId::random(), raw(&addresses));
     assert_eq!(parsed.len(), addresses.len());
+}
+
+#[test]
+fn dns_listen_addresses_are_limited() {
+    let addresses: Vec<String> = (1..=MAX_LISTEN_ADDRESSES)
+        .map(|name| format!("/dns/n{name}.1-1-1-1.sslip.io/tcp/30333"))
+        .chain(["/ip4/2.2.2.2/tcp/30333".to_string()])
+        .collect();
+    let addresses: Vec<&str> = addresses.iter().map(String::as_str).collect();
+
+    let parsed = parse_listen_addresses(PeerId::random(), raw(&addresses));
+    assert_eq!(parsed.len(), MAX_DNS_ADDRESSES + 1);
+    assert!(parsed[..MAX_DNS_ADDRESSES]
+        .iter()
+        .all(|address| std::matches!(Host::from(address), Host::Dns(_))));
+    assert!(Host::from(&parsed[MAX_DNS_ADDRESSES]) == Host::Ip("2.2.2.2".parse().unwrap()));
 }
 
 #[test]
