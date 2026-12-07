@@ -45,6 +45,12 @@ use std::{
 /// Maximum number of addresses to store for a peer.
 pub(super) const MAX_ADDRESSES: usize = 32;
 
+/// Maximum total size of the addresses returned for a peer.
+///
+/// Remote peers choose these addresses, so the bound keeps one peer from filling a response.
+/// It fits [`MAX_ADDRESSES`] addresses of 96 bytes, and 20 such peers fit a 70 KiB message.
+const MAX_ADDRESSES_SIZE: usize = 3072;
+
 construct_uint! {
     /// 256-bit unsigned integer.
     pub(super) struct U256(4);
@@ -284,9 +290,20 @@ impl KademliaPeer {
         }
     }
 
-    /// Returns the addresses of the peer.
+    /// Returns the best addresses of the peer, bounded in number and in total size.
     pub fn addresses(&self) -> Vec<Multiaddr> {
-        self.address_store.addresses(MAX_ADDRESSES)
+        let mut addresses = self.address_store.addresses(MAX_ADDRESSES);
+        let mut size: usize = addresses.iter().map(Multiaddr::len).sum();
+
+        // Drop the longest first, so oversized addresses can't crowd out the others.
+        while size > MAX_ADDRESSES_SIZE {
+            let longest = (0..addresses.len())
+                .max_by_key(|&index| addresses[index].len())
+                .expect("size is non-zero; qed");
+            size -= addresses.remove(longest).len();
+        }
+
+        addresses
     }
 
     /// Remove non-global addresses of the peer.
@@ -322,13 +339,51 @@ impl From<&KademliaPeer> for schema::kademlia::Peer {
     fn from(peer: &KademliaPeer) -> Self {
         schema::kademlia::Peer {
             id: peer.peer.to_bytes(),
-            addrs: peer
-                .address_store
-                .addresses(MAX_ADDRESSES)
-                .iter()
-                .map(|address| address.to_vec())
-                .collect(),
+            addrs: peer.addresses().iter().map(|address| address.to_vec()).collect(),
             connection: peer.connection.into(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use multiaddr::Protocol;
+
+    fn dns_address(len: usize) -> Multiaddr {
+        Multiaddr::empty().with(Protocol::Dns("a".repeat(len).into()))
+    }
+
+    #[test]
+    fn addresses_bounded_in_size() {
+        let small = "/ip4/1.1.1.1/tcp/30333".parse::<Multiaddr>().unwrap();
+        let medium = dns_address(MAX_ADDRESSES_SIZE / 2);
+        let peer = KademliaPeer::new(
+            PeerId::random(),
+            vec![
+                dns_address(MAX_ADDRESSES_SIZE - 16),
+                medium.clone(),
+                small.clone(),
+            ],
+            ConnectionType::NotConnected,
+        );
+
+        let mut addresses = peer.addresses();
+        addresses.sort_by_key(Multiaddr::len);
+        assert_eq!(addresses, vec![small, medium]);
+        assert_eq!(schema::kademlia::Peer::from(&peer).addrs.len(), 2);
+    }
+
+    #[test]
+    fn addresses_bounded_in_number() {
+        let peer = KademliaPeer::new(
+            PeerId::random(),
+            (0..2 * MAX_ADDRESSES)
+                .map(|port| format!("/ip4/1.1.1.1/tcp/{port}").parse().unwrap())
+                .collect(),
+            ConnectionType::NotConnected,
+        );
+
+        assert_eq!(peer.addresses().len(), MAX_ADDRESSES);
     }
 }
