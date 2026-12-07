@@ -370,6 +370,27 @@ fn local_addresses_are_limited_per_host() {
 }
 
 #[test]
+fn local_dns_addresses_are_limited() {
+    let peer = PeerId::random();
+    let public = (1..=20)
+        .map(|name| format!("/dns/n{name}.example.com/tcp/30333/p2p/{peer}").parse().unwrap())
+        .collect();
+    let listen: HashSet<Multiaddr> = (1..=4)
+        .map(|host| format!("/ip4/2.2.2.{host}/tcp/30333/p2p/{peer}").parse().unwrap())
+        .collect();
+
+    let addresses = local_addresses(public, listen.clone());
+    assert_eq!(addresses.len(), MAX_DNS_ADDRESSES + listen.len());
+    assert!(listen.iter().all(|address| addresses.contains(address)));
+
+    let addresses = addresses.iter().map(Multiaddr::to_vec).collect();
+    assert_eq!(
+        parse_listen_addresses(peer, addresses).len(),
+        MAX_DNS_ADDRESSES + listen.len()
+    );
+}
+
+#[test]
 fn local_dns_and_ipv6_addresses_are_all_sent() {
     let peer = PeerId::random();
     let public: Vec<Multiaddr> = ["a.example.com", "b.example.org"]

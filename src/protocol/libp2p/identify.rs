@@ -514,7 +514,8 @@ impl Identify {
 }
 
 /// Public addresses first, then global and other listen addresses, each once, ending with the
-/// local peer ID and at most `MAX_ADDRESSES_PER_HOST` per host since receivers keep no more.
+/// local peer ID, with at most `MAX_ADDRESSES_PER_HOST` per host and `MAX_DNS_ADDRESSES` DNS names
+/// since receivers keep no more.
 fn local_addresses(public: Vec<Multiaddr>, listen: HashSet<Multiaddr>) -> Vec<Multiaddr> {
     let mut listen: Vec<_> = listen
         .into_iter()
@@ -529,9 +530,15 @@ fn local_addresses(public: Vec<Multiaddr>, listen: HashSet<Multiaddr>) -> Vec<Mu
     addresses.extend(listen);
 
     let mut hosts = Vec::new();
+    let mut dns = 0;
     addresses.retain(|address| {
         let host = Host::from(address);
-        let keep = hosts.iter().filter(|known| **known == host).count() < MAX_ADDRESSES_PER_HOST;
+        let mut keep =
+            hosts.iter().filter(|known| **known == host).count() < MAX_ADDRESSES_PER_HOST;
+        if keep && std::matches!(host, Host::Dns(_)) {
+            dns += 1;
+            keep = dns <= MAX_DNS_ADDRESSES;
+        }
         hosts.push(host);
         keep
     });
