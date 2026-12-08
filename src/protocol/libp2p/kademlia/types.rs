@@ -49,7 +49,7 @@ pub(super) const MAX_ADDRESSES: usize = 32;
 ///
 /// Remote peers choose these addresses, so the bound keeps one peer from filling a response.
 /// It fits [`MAX_ADDRESSES`] addresses of 96 bytes, and 20 such peers fit a 70 KiB message.
-const MAX_ADDRESSES_SIZE: usize = 3072;
+const MAX_ADDRESSES_SIZE: usize = MAX_ADDRESSES * 96;
 
 construct_uint! {
     /// 256-bit unsigned integer.
