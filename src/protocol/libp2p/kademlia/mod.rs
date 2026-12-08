@@ -470,7 +470,7 @@ impl Kademlia {
     /// message.
     fn send_response(&mut self, peer: PeerId, response: Option<Vec<u8>>, substream: Substream) {
         let Some(response) = response else {
-            tracing::debug!(target: LOG_TARGET, ?peer, "response exceeds the maximum message size");
+            tracing::warn!(target: LOG_TARGET, ?peer, "response exceeds the maximum message size");
             return;
         };
 
