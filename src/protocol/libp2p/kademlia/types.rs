@@ -48,7 +48,8 @@ pub(super) const MAX_ADDRESSES: usize = 32;
 /// Maximum total size of the addresses returned for a peer.
 ///
 /// Remote peers choose these addresses, so the bound keeps one peer from filling a response.
-/// It fits [`MAX_ADDRESSES`] addresses of 96 bytes, and 20 such peers fit a 70 KiB message.
+/// 96 bytes is the encoded size of `/dns/<48-char host>/tcp/<port>/wss/p2p/<Ed25519 peer ID>`
+/// (50 + 3 + 2 + 41 bytes). 20 peers with [`MAX_ADDRESSES`] such addresses fit a 70 KiB message.
 const MAX_ADDRESSES_SIZE: usize = MAX_ADDRESSES * 96;
 
 construct_uint! {
