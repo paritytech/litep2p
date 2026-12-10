@@ -353,10 +353,10 @@ impl ProtocolSet {
     }
 
     async fn report_to(
-        senders: Vec<(ProtocolName, Sender<InnerTransportEvent>)>,
+        protocols: Vec<(ProtocolName, Sender<InnerTransportEvent>)>,
         event: impl Fn() -> InnerTransportEvent,
     ) {
-        let futures = senders.into_iter().map(|(_, tx)| {
+        let futures = protocols.into_iter().map(|(_, tx)| {
             let event = event();
             async move {
                 let _ = tx.send(event).await;
@@ -371,11 +371,11 @@ impl ProtocolSet {
         let connection_handle = self.connection.downgrade();
         // protocols registered later get the downgraded handle, so it doesn't keep the connection
         // open
-        let senders =
+        let protocols =
             self.protocols.add_connection(peer, endpoint.clone(), self.connection.clone());
         self.established = true;
 
-        Self::report_to(senders, || InnerTransportEvent::ConnectionEstablished {
+        Self::report_to(protocols, || InnerTransportEvent::ConnectionEstablished {
             peer,
             connection: endpoint.connection_id(),
             endpoint: endpoint.clone(),
