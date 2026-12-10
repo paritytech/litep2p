@@ -1426,7 +1426,9 @@ impl WebRtcConnection {
             };
 
             // If nothing has expired yet, this is a no-op.
-            self.drain_opening_deadlines().await;
+            if !self.drain_opening_deadlines().await {
+                return self.on_connection_closed().await;
+            }
 
             // Update the timeout by comparing it against the next opening-channel deadline.
             // This way, the next iteration will drain the next deadline.
@@ -1587,7 +1589,10 @@ impl WebRtcConnection {
     ///
     /// If the channel has an SCTP stream, its state is deliberately left untouched so
     /// the next `on_channel_closed` call will properly handle it.
-    async fn drain_opening_deadlines(&mut self) {
+    ///
+    /// Returns `false` if the connection must be closed: a pending outbound channel was closed
+    /// a full timeout ago and `str0m` never reported it.
+    async fn drain_opening_deadlines(&mut self) -> bool {
         loop {
             let channel_id = match self.opening_deadlines.front() {
                 Some((channel_id, deadline)) if Instant::now() >= *deadline => *channel_id,
@@ -1595,7 +1600,8 @@ impl WebRtcConnection {
             };
 
             self.opening_deadlines.pop_front();
-            if !self.pending_outbound.contains_key(&channel_id)
+            let pending_outbound = self.pending_outbound.contains_key(&channel_id);
+            if !pending_outbound
                 && !matches!(
                     self.channels.get(&channel_id),
                     Some(ChannelState::InboundOpening { .. })
@@ -1604,6 +1610,21 @@ impl WebRtcConnection {
             {
                 continue;
             };
+
+            // `str0m` reports a closed channel on its own, without waiting for the peer, unless
+            // the channel never got an SCTP stream id. That only happens once the peer holds
+            // every id, and `str0m` then neither closes the channel nor stops retrying the
+            // allocation. Only closing the connection releases the substream and its permit.
+            if pending_outbound && self.opening_timed_out.contains(&channel_id) {
+                tracing::debug!(
+                    target: LOG_TARGET,
+                    peer = ?self.peer,
+                    ?channel_id,
+                    "outbound channel can't be opened nor closed, closing connection",
+                );
+
+                return false;
+            }
 
             tracing::debug!(
                 target: LOG_TARGET,
@@ -1614,6 +1635,11 @@ impl WebRtcConnection {
 
             self.opening_timed_out.insert(channel_id);
             self.rtc.direct_api().close_data_channel(channel_id);
+
+            if pending_outbound {
+                // Check that the close was reported.
+                self.add_opening_deadline(channel_id);
+            }
 
             if let Some(ChannelState::OutboundOpening { context, .. }) =
                 self.channels.insert(channel_id, ChannelState::Closing)
@@ -1641,6 +1667,8 @@ impl WebRtcConnection {
                     .await;
             }
         }
+
+        true
     }
 }
 

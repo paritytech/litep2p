@@ -493,6 +493,96 @@ mod tests {
         assert!(connection.mgr_rx.try_recv().is_err());
     }
 
+    /// Open an outbound substream and make every opening deadline due.
+    ///
+    /// No SCTP association exists here, so the channel gets no stream id: the state `str0m` is in
+    /// once a peer holds every id.
+    async fn open_substream_past_deadline(connection: &mut FuzzConnection) -> ChannelId {
+        let permit = connection.connection.protocol_set.try_get_permit().expect("permit");
+        let substream_id = connection.connection.protocol_set.next_substream_id();
+        connection
+            .connection
+            .on_open_substream(
+                ProtocolName::from("/ipfs/ping/1.0.0"),
+                Vec::new(),
+                substream_id,
+                permit,
+                SubstreamKeepAlive::No,
+            )
+            .await;
+        expire_opening_deadlines(connection);
+
+        *connection.connection.pending_outbound.keys().next().expect("pending channel")
+    }
+
+    fn expire_opening_deadlines(connection: &mut FuzzConnection) {
+        for (_, deadline) in connection.connection.opening_deadlines.iter_mut() {
+            *deadline = Instant::now();
+        }
+    }
+
+    /// `str0m` neither closes nor reports a channel that never got a stream id, so its substream
+    /// and permit would be held forever. The connection must be closed instead.
+    #[tokio::test]
+    async fn unclosable_outbound_channel_closes_connection() {
+        use crate::{protocol::InnerTransportEvent, transport::manager::TransportManagerEvent};
+
+        let mut connection = FuzzConnection::new(protocols()).await.expect("scaffold to build");
+        let channel_id = open_substream_past_deadline(&mut connection).await;
+
+        // The channel is closed first, and gets a full timeout to be reported.
+        assert!(connection.connection.drain_opening_deadlines().await);
+        assert!(connection.connection.pending_outbound.contains_key(&channel_id));
+        assert!(connection.connection.opening_timed_out.contains(&channel_id));
+        assert!(connection.connection.drain_opening_deadlines().await);
+
+        expire_opening_deadlines(&mut connection);
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            connection.connection.run_event_loop(),
+        )
+        .await
+        .expect("event loop to exit");
+
+        assert!(matches!(
+            connection.protocol_rx.try_recv(),
+            Ok(InnerTransportEvent::SubstreamOpenFailure { .. })
+        ));
+        assert!(matches!(
+            connection.mgr_rx.try_recv(),
+            Ok(TransportManagerEvent::ConnectionClosed { .. })
+        ));
+    }
+
+    /// A timed-out outbound channel that `str0m` reports closed leaves the connection open.
+    #[tokio::test]
+    async fn closed_outbound_channel_keeps_connection_open() {
+        use crate::protocol::InnerTransportEvent;
+
+        let mut connection = FuzzConnection::new(protocols()).await.expect("scaffold to build");
+        let channel_id = open_substream_past_deadline(&mut connection).await;
+
+        assert!(connection.connection.drain_opening_deadlines().await);
+        // What the event loop does on `Event::ChannelClose`.
+        connection
+            .connection
+            .on_channel_closed(channel_id)
+            .await
+            .expect("channel to close");
+        assert!(matches!(
+            connection.protocol_rx.try_recv(),
+            Ok(InnerTransportEvent::SubstreamOpenFailure {
+                error: SubstreamError::NegotiationError(crate::error::NegotiationError::Timeout),
+                ..
+            })
+        ));
+
+        expire_opening_deadlines(&mut connection);
+        assert!(connection.connection.drain_opening_deadlines().await);
+        assert!(connection.connection.opening_deadlines.is_empty());
+        assert!(connection.connection.pending_outbound.is_empty());
+    }
+
     #[tokio::test]
     async fn inbound_channels_past_the_cap_are_closed() {
         let mut connection = FuzzConnection::new(protocols()).await.expect("scaffold to build");
