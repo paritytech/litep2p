@@ -107,6 +107,8 @@ impl ProtocolRegistry {
         WeakProtocolRegistry(Arc::downgrade(&self.0))
     }
 
+    /// Apply `f` to the installed protocols and recompute the fallback name and keep-alive maps
+    /// from the result, keeping the tracked connections.
     fn rebuild<R>(
         protocols: &mut Protocols,
         f: impl FnOnce(&mut HashMap<ProtocolName, ProtocolContext>) -> R,
