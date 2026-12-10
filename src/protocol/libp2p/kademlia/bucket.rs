@@ -96,7 +96,6 @@ impl KBucket {
     }
 
     /// Get entry into the bucket.
-    // TODO: https://github.com/paritytech/litep2p/pull/184 should optimize this
     pub fn entry<K: Clone>(&mut self, key: Key<K>) -> KBucketEntry<'_> {
         self.replace_if_expired();
 
