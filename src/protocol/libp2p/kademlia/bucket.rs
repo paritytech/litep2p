@@ -53,8 +53,7 @@ impl KBucketEntry<'_> {
 /// Kademlia k-bucket.
 #[derive(Debug)]
 pub struct KBucket {
-    // TODO: https://github.com/paritytech/litep2p/issues/335
-    // store peers in a btreemap with increasing distance from local key?
+    /// Ordered from least to most recently seen.
     nodes: Vec<KademliaPeer>,
 }
 
@@ -88,11 +87,24 @@ impl KBucket {
     }
 
     fn insert(&mut self, new: KademliaPeer) {
-        if self.nodes.len() < K_VALUE {
-            self.nodes.push(new);
-        } else if let Some(old) = self.nodes.iter_mut().find(|node| is_replaceable(node)) {
-            *old = new;
+        if self.nodes.len() == K_VALUE {
+            match self.nodes.iter().position(is_replaceable) {
+                Some(index) => self.nodes.remove(index),
+                None => return,
+            };
         }
+
+        self.nodes.push(new);
+    }
+
+    /// Mark the peer as connected and most recently seen.
+    pub fn on_connected<K: Clone>(&mut self, key: &Key<K>) -> Option<&mut KademliaPeer> {
+        let index = self.nodes.iter().position(|node| &node.key == key)?;
+        self.nodes[index..].rotate_left(1);
+
+        let node = self.nodes.last_mut()?;
+        node.connection = ConnectionType::Connected;
+        Some(node)
     }
 
     /// Get iterator over the k-bucket, sorting the k-bucket entries in increasing order
@@ -197,5 +209,25 @@ mod tests {
         }
 
         assert!(bucket.nodes.is_empty());
+    }
+
+    #[test]
+    fn connected_peer_becomes_most_recently_seen() {
+        let mut bucket = KBucket::new();
+        let peers: Vec<_> = (0..3).map(|_| PeerId::random()).collect();
+
+        for peer in &peers {
+            bucket.entry(Key::from(*peer)).insert(KademliaPeer::new(
+                *peer,
+                vec![],
+                ConnectionType::NotConnected,
+            ));
+        }
+
+        let connected = bucket.on_connected(&Key::from(peers[0])).unwrap();
+        assert_eq!(connected.connection, ConnectionType::Connected);
+
+        let order: Vec<_> = bucket.nodes.iter().map(|node| node.peer).collect();
+        assert_eq!(order, vec![peers[1], peers[2], peers[0]]);
     }
 }

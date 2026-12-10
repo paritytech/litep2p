@@ -145,22 +145,29 @@ impl RoutingTable {
 
     /// Update the status of the peer on connection established.
     ///
-    /// If the peer exists in the routing table, the connection is set to `Connected`.
+    /// If the peer exists in the routing table, the connection is set to `Connected` and the peer
+    /// becomes the most recently seen in its k-bucket.
     /// If the endpoint represents an address we have dialed, the address score
     /// is updated in the store of the peer, making it more likely to be used in the future.
     pub fn on_connection_established(&mut self, key: Key<PeerId>, endpoint: Endpoint) {
         tracing::trace!(target: LOG_TARGET, ?key, ?endpoint, "on connection established");
 
-        if let KBucketEntry::Occupied(entry) = self.entry(key) {
-            entry.connection = ConnectionType::Connected;
+        let Some(entry) = self.on_connected(key) else {
+            return;
+        };
 
-            if let Endpoint::Dialer { address, .. } = endpoint {
-                entry.address_store.insert(AddressRecord::from_raw_multiaddr_with_score(
-                    address,
-                    scores::CONNECTION_ESTABLISHED,
-                ));
-            }
+        if let Endpoint::Dialer { address, .. } = endpoint {
+            entry.address_store.insert(AddressRecord::from_raw_multiaddr_with_score(
+                address,
+                scores::CONNECTION_ESTABLISHED,
+            ));
         }
+    }
+
+    /// Mark the peer as connected and most recently seen.
+    fn on_connected(&mut self, key: Key<PeerId>) -> Option<&mut KademliaPeer> {
+        let index = BucketIndex::new(&self.local_key.distance(&key))?;
+        self.buckets[index.get()].on_connected(&key)
     }
 
     /// Add known peer to [`RoutingTable`].
