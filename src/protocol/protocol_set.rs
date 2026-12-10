@@ -223,12 +223,25 @@ pub enum ProtocolCommand {
 /// Each connection gets a copy of [`ProtocolSet`] which allows it to interact
 /// directly with installed protocols.
 pub struct ProtocolSet {
+    /// Installed protocols, shared with the transport manager and other connections.
     protocols: ProtocolRegistry,
+
+    /// TX channel for reporting the closed connection to the transport manager.
     mgr_tx: Sender<TransportManagerEvent>,
+
+    /// Handle given to protocols for opening substreams over this connection.
     connection: ConnectionHandle,
+
+    /// RX channel for commands sent by protocols over `connection`.
     rx: Receiver<ProtocolCommand>,
+
+    /// Counter shared by all connections for allocating substream IDs.
     #[allow(unused)]
     next_substream_id: Arc<AtomicUsize>,
+
+    /// Whether the connection was reported as established and not yet as closed.
+    ///
+    /// If set on drop, the connection is removed from `protocols`.
     established: bool,
 }
 
