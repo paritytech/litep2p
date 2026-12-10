@@ -68,6 +68,9 @@ const BACKPRESSURE_THRESHOLD: usize = 16 * (1 << 10); // 16 KB
 /// Maximum number of pending messages supported per channel.
 const MAX_PENDING_PER_CHANNEL: usize = 16;
 
+/// Maximum number of channels per connection, same as the yamux default stream limit.
+const MAX_CHANNELS: usize = 512;
+
 /// Opening channel context.
 #[derive(Debug)]
 struct ChannelContext {
@@ -342,6 +345,19 @@ impl WebRtcConnection {
         }
 
         let Some(mut context) = self.pending_outbound.remove(&channel_id) else {
+            if self.channels.len() + self.pending_outbound.len() >= MAX_CHANNELS {
+                tracing::debug!(
+                    target: LOG_TARGET,
+                    peer = ?self.peer,
+                    ?channel_id,
+                    "too many channels, rejecting inbound channel",
+                );
+
+                self.rtc.direct_api().close_data_channel(channel_id);
+                self.channels.insert(channel_id, ChannelState::Closing);
+                return Ok(());
+            }
+
             tracing::trace!(
                 target: LOG_TARGET,
                 peer = ?self.peer,

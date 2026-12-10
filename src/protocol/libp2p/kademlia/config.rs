@@ -87,6 +87,9 @@ pub struct Config {
     /// Replication factor.
     pub(super) replication_factor: usize,
 
+    /// Maximum size of a message.
+    pub(super) max_message_size: usize,
+
     /// Known peers.
     pub(super) known_peers: HashMap<PeerId, Vec<Multiaddr>>,
 
@@ -161,6 +164,7 @@ impl Config {
                 memory_store_config,
                 codec: ProtocolCodec::UnsignedVarint(Some(max_message_size)),
                 replication_factor,
+                max_message_size,
                 known_peers,
                 cmd_rx,
                 event_tx,
