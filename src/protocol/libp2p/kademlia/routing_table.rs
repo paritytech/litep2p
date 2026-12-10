@@ -125,6 +125,7 @@ impl RoutingTable {
     /// Update the addresses of the peer on dial failures.
     ///
     /// The addresses are updated with a negative score making them subject to removal.
+    /// If the peer was being probed, it is replaced by the peer waiting for its slot.
     pub fn on_dial_failure(&mut self, key: Key<PeerId>, addresses: &[Multiaddr]) {
         tracing::trace!(
             target: LOG_TARGET,
@@ -133,7 +134,12 @@ impl RoutingTable {
             "on dial failure"
         );
 
-        if let KBucketEntry::Occupied(entry) = self.entry(key) {
+        let Some(index) = BucketIndex::new(&self.local_key.distance(&key)) else {
+            return;
+        };
+        let bucket = &mut self.buckets[index.get()];
+
+        if let KBucketEntry::Occupied(entry) = bucket.entry(key.clone()) {
             for address in addresses {
                 entry.address_store.insert(AddressRecord::from_raw_multiaddr_with_score(
                     address.clone(),
@@ -141,6 +147,8 @@ impl RoutingTable {
                 ));
             }
         }
+
+        bucket.on_probe_failure(&key);
     }
 
     /// Update the status of the peer on connection established.
@@ -178,13 +186,16 @@ impl RoutingTable {
     /// The operation is ignored when:
     ///  - the provided addresses are empty
     ///  - the local node is being added
-    ///  - the routing table is full
+    ///  - the k-bucket is full and has a peer pending or no disconnected peers
+    ///
+    /// If the k-bucket is full, the peer is kept pending and the least recently seen disconnected
+    /// peer is returned to be probed.
     pub fn add_known_peer(
         &mut self,
         peer: PeerId,
         addresses: Vec<Multiaddr>,
         connection: ConnectionType,
-    ) {
+    ) -> Option<PeerId> {
         tracing::trace!(
             target: LOG_TARGET,
             ?peer,
@@ -212,7 +223,7 @@ impl RoutingTable {
                 ?peer,
                 "tried to add zero addresses to the routing table"
             );
-            return;
+            return None;
         }
 
         match self.entry(Key::from(peer)) {
@@ -220,9 +231,8 @@ impl RoutingTable {
                 entry.push_addresses(addresses);
                 entry.connection = connection;
             }
-            entry @ KBucketEntry::Vacant(_) => {
-                entry.insert(KademliaPeer::new(peer, addresses, connection));
-            }
+            entry @ KBucketEntry::Vacant(_) =>
+                return entry.insert(KademliaPeer::new(peer, addresses, connection)),
             KBucketEntry::LocalNode => tracing::warn!(
                 target: LOG_TARGET,
                 ?peer,
@@ -234,6 +244,8 @@ impl RoutingTable {
                 "routing table full, cannot add new entry",
             ),
         }
+
+        None
     }
 
     /// Get `limit` closest peers to `target` from the k-buckets.
@@ -459,8 +471,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore]
-    fn peer_disconnects_and_is_evicted() {
+    fn disconnected_peer_is_evicted_after_failed_probe() {
         let mut rng = rand::thread_rng();
         let own_peer_id = PeerId::random();
         let own_key = Key::from(own_peer_id);
@@ -473,21 +484,19 @@ mod tests {
                 let entry = table.entry(key.clone());
 
                 assert!(std::matches!(entry, KBucketEntry::Vacant(_)));
-                entry.insert(KademliaPeer::new(peer, vec![], ConnectionType::Connected));
+                let mut node = KademliaPeer::new(peer, vec![], ConnectionType::Connected);
+                node.key = key.clone();
+                entry.insert(node);
 
                 (peer, key)
             })
             .collect::<Vec<_>>();
 
-        // try to add another peer and verify the peer is rejected
-        // because the k-bucket is full of connected nodes
-        let peer = PeerId::random();
-        let distance = BucketIndex(253).rand_distance(&mut rng);
-        let key_bytes = own_key.for_distance(distance);
-        let key = Key::from_bytes(key_bytes, peer);
-
-        let entry = table.entry(key.clone());
-        assert!(std::matches!(entry, KBucketEntry::NoSlot));
+        let (key, peer) = random_peer(&mut rng, own_key.clone(), 253);
+        assert!(std::matches!(
+            table.entry(key.clone()),
+            KBucketEntry::NoSlot
+        ));
 
         // disconnect random peer
         match table.entry(peers[3].1.clone()) {
@@ -497,24 +506,31 @@ mod tests {
             _ => panic!("invalid state for node"),
         }
 
-        // try to add the previously rejected peer again and verify it's added
-        let entry = table.entry(key.clone());
-        assert!(std::matches!(entry, KBucketEntry::Vacant(_)));
-        entry.insert(KademliaPeer::new(
+        // the disconnected peer is probed before the new peer can take its slot
+        let mut node = KademliaPeer::new(
             peer,
             vec!["/ip6/::1/tcp/8888".parse().unwrap()],
             ConnectionType::CanConnect,
+        );
+        node.key = key.clone();
+        let probed = table.entry(key.clone()).insert(node);
+        assert_eq!(probed, Some(peers[3].0));
+        assert!(table.closest(&key, 20).iter().all(|entry| entry.peer != peer));
+
+        table.on_dial_failure(peers[3].1.clone(), &[]);
+        assert!(std::matches!(
+            table.entry(peers[3].1.clone()),
+            KBucketEntry::NoSlot
         ));
 
-        // verify the node is still there
-        let entry = table.entry(key.clone());
-        let addresses = vec!["/ip6/::1/tcp/8888".parse().unwrap()];
-
-        match entry {
+        match table.entry(key.clone()) {
             KBucketEntry::Occupied(entry) => {
                 assert_eq!(entry.key, key);
                 assert_eq!(entry.peer, peer);
-                assert_eq!(entry.addresses(), addresses);
+                assert_eq!(
+                    entry.addresses(),
+                    vec!["/ip6/::1/tcp/8888".parse().unwrap()]
+                );
                 assert_eq!(entry.connection, ConnectionType::CanConnect);
             }
             state => panic!("invalid state for `KBucketEntry`: {state:?}"),
