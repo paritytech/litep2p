@@ -47,7 +47,7 @@ use indexmap::IndexMap;
 use str0m::{
     channel::{ChannelConfig, ChannelId, Reliability},
     net::{DatagramRecv, Protocol as Str0mProtocol, Receive},
-    Event, IceConnectionState, Input, Output, RtcError,
+    Event, IceConnectionState, Input, Output,
 };
 use tokio::sync::mpsc::Receiver;
 
@@ -1441,17 +1441,28 @@ impl WebRtcConnection {
                     Some(datagram) => {
                         let contents = match catch_panic(|| {
                             DatagramRecv::try_from(datagram.as_slice())
-                        })
-                        .and_then(|contents| contents.map_err(RtcError::Net))
-                        {
-                            Ok(contents) => contents,
+                        }) {
+                            Ok(Ok(contents)) => contents,
+                            // The datagram is not authenticated, anyone who knows the peer's
+                            // address can send it. Drop it and keep the connection.
+                            Ok(Err(error)) => {
+                                tracing::trace!(
+                                    target: LOG_TARGET,
+                                    peer = ?self.peer,
+                                    ?error,
+                                    datagram_len = datagram.len(),
+                                    "failed to parse inbound datagram, dropping it",
+                                );
+
+                                continue;
+                            }
                             Err(error) => {
                                 tracing::debug!(
                                     target: LOG_TARGET,
                                     peer = ?self.peer,
                                     ?error,
                                     datagram_len = datagram.len(),
-                                    "failed to parse inbound datagram, closing connection",
+                                    "parsing inbound datagram panicked, closing connection",
                                 );
 
                                 return self.on_connection_closed().await;

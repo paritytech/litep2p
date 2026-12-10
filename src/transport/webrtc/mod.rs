@@ -896,17 +896,19 @@ fn is_stun_packet(bytes: &[u8]) -> bool {
 /// but carried inside DTLS.
 /// RTP/RTCP never arrive, since no media is negotiated.
 ///
-/// The accepted set mirrors str0m's own classifier (`str0m::io::MultiplexKind`):
+/// The accepted set follows str0m's own classifier (`str0m::io::MultiplexKind`):
 /// STUN is `byte0 < 2` with a full 20-byte header,
 /// DTLS is `byte0` in `20..=63`.
+/// STUN must also carry the magic cookie, which str0m's parser requires.
 ///
-/// A datagram that passes this filter but that str0m then rejects
-/// closes the connection which would tear down a live peer.
+/// The filter is cheaper than str0m's parser but not as strict.
+/// A datagram that passes it can still fail to parse,
+/// and the connection then drops that datagram and stays open.
 fn is_forwardable(bytes: &[u8]) -> bool {
     match bytes.first().copied() {
-        // STUN messages always carry a 20-byte header,
-        // shorter ones are rejected by str0m.
-        Some(0..=1) => bytes.len() >= 20,
+        // STUN messages always carry a 20-byte header and the magic cookie,
+        // anything else is rejected by str0m.
+        Some(0..=1) => is_stun_packet(bytes),
         Some(20..=63) => true,
         _ => false,
     }
@@ -1293,10 +1295,13 @@ mod tests {
 
     #[test]
     fn stun_and_dtls_are_forwardable() {
-        // STUN, which always carries a 20-byte header.
+        // STUN, which always carries a 20-byte header and the magic cookie.
         assert!(is_forwardable(&stun_datagram(20)));
         assert!(is_forwardable(&stun_datagram(64)));
-        assert!(is_forwardable(&[0x01; 20]));
+
+        let mut datagram = stun_datagram(20);
+        datagram[0] = 0x01;
+        assert!(is_forwardable(&datagram));
 
         // DTLS, at any length.
         for byte in 20..=63 {
@@ -1311,8 +1316,7 @@ mod tests {
     #[test]
     fn truncated_stun_datagrams_are_not_forwardable() {
         // str0m only classifies `byte0 < 2` as STUN once the 20-byte header is complete, and
-        // errors otherwise. Forwarding these would let a spoofed datagram close a live
-        // connection, so they must be dropped here.
+        // errors otherwise, so they are dropped here.
         for len in 0..20 {
             assert!(
                 !is_forwardable(&stun_datagram(len)),
@@ -1323,6 +1327,21 @@ mod tests {
                 "{len}-byte stun datagram should not be forwardable"
             );
         }
+    }
+
+    #[test]
+    fn stun_datagrams_without_magic_cookie_are_not_forwardable() {
+        // str0m's STUN parser rejects a missing cookie, so these are dropped before they take
+        // a slot in the connection's datagram queue.
+        for len in [20, 64] {
+            assert!(!is_forwardable(&vec![0x00; len]));
+            assert!(!is_forwardable(&vec![0x01; len]));
+        }
+
+        // One wrong cookie byte is enough.
+        let mut datagram = stun_datagram(20);
+        datagram[7] ^= 0x01;
+        assert!(!is_forwardable(&datagram));
     }
 
     #[test]
