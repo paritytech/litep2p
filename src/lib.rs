@@ -483,9 +483,9 @@ impl Litep2p {
             "enable ipfs kademlia protocol",
         );
 
-        let main_protocol = kademlia_config    
-            .protocol_names                                                                       
-            .first()                                                               
+        let main_protocol = kademlia_config
+            .protocol_names
+            .first()
             .expect("main protocol name is always pushed first; qed");
         let fallback_names = kademlia_config.protocol_names.iter().skip(1).cloned().collect();
 
