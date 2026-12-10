@@ -483,7 +483,10 @@ impl Litep2p {
             "enable ipfs kademlia protocol",
         );
 
-        let main_protocol = kademlia_config.protocol_names.first().expect("protocol name to exist");
+        let main_protocol = kademlia_config    
+            .protocol_names                                                                       
+            .first()                                                               
+            .expect("main protocol name is always pushed first; qed");
         let fallback_names = kademlia_config.protocol_names.iter().skip(1).cloned().collect();
 
         // client-mode instances don't answer inbound requests, so their protocol names are
