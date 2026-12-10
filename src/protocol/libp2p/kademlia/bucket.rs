@@ -21,10 +21,9 @@
 
 //! Kademlia k-bucket implementation.
 
-use crate::{
-    protocol::libp2p::kademlia::types::{ConnectionType, KademliaPeer, Key},
-    PeerId,
-};
+use crate::protocol::libp2p::kademlia::types::{ConnectionType, KademliaPeer, Key};
+
+const K_VALUE: usize = 20;
 
 /// K-bucket entry.
 #[derive(Debug)]
@@ -35,69 +34,65 @@ pub enum KBucketEntry<'a> {
     /// Occupied entry to a connected node.
     Occupied(&'a mut KademliaPeer),
 
-    /// Vacant entry.
-    Vacant(&'a mut KademliaPeer),
+    /// The peer is not in the bucket but can be inserted.
+    Vacant(&'a mut KBucket),
 
     /// Entry not found and any present entry cannot be replaced.
     NoSlot,
 }
 
-impl<'a> KBucketEntry<'a> {
+impl KBucketEntry<'_> {
     /// Insert new entry into the entry if possible.
-    pub fn insert(&'a mut self, new: KademliaPeer) {
-        if let KBucketEntry::Vacant(old) = self {
-            old.peer = new.peer;
-            old.key = Key::from(new.peer);
-            old.address_store = new.address_store;
-            old.connection = new.connection;
+    pub fn insert(self, new: KademliaPeer) {
+        if let KBucketEntry::Vacant(bucket) = self {
+            bucket.insert(new);
         }
     }
 }
 
 /// Kademlia k-bucket.
+#[derive(Debug)]
 pub struct KBucket {
     // TODO: https://github.com/paritytech/litep2p/issues/335
     // store peers in a btreemap with increasing distance from local key?
     nodes: Vec<KademliaPeer>,
 }
 
+fn is_replaceable(peer: &KademliaPeer) -> bool {
+    std::matches!(
+        peer.connection,
+        ConnectionType::NotConnected | ConnectionType::CannotConnect
+    )
+}
+
 impl KBucket {
     /// Create new [`KBucket`].
     pub fn new() -> Self {
         Self {
-            nodes: Vec::with_capacity(20),
+            nodes: Vec::with_capacity(K_VALUE),
         }
     }
 
     /// Get entry into the bucket.
     // TODO: https://github.com/paritytech/litep2p/pull/184 should optimize this
     pub fn entry<K: Clone>(&mut self, key: Key<K>) -> KBucketEntry<'_> {
-        for i in 0..self.nodes.len() {
-            if self.nodes[i].key == key {
-                return KBucketEntry::Occupied(&mut self.nodes[i]);
-            }
+        if let Some(index) = self.nodes.iter().position(|node| node.key == key) {
+            return KBucketEntry::Occupied(&mut self.nodes[index]);
         }
 
-        if self.nodes.len() < 20 {
-            self.nodes.push(KademliaPeer::new(
-                PeerId::random(),
-                vec![],
-                ConnectionType::NotConnected,
-            ));
-            let len = self.nodes.len() - 1;
-            return KBucketEntry::Vacant(&mut self.nodes[len]);
-        }
-
-        for i in 0..self.nodes.len() {
-            match self.nodes[i].connection {
-                ConnectionType::NotConnected | ConnectionType::CannotConnect => {
-                    return KBucketEntry::Vacant(&mut self.nodes[i]);
-                }
-                _ => continue,
-            }
+        if self.nodes.len() < K_VALUE || self.nodes.iter().any(is_replaceable) {
+            return KBucketEntry::Vacant(self);
         }
 
         KBucketEntry::NoSlot
+    }
+
+    fn insert(&mut self, new: KademliaPeer) {
+        if self.nodes.len() < K_VALUE {
+            self.nodes.push(new);
+        } else if let Some(old) = self.nodes.iter_mut().find(|node| is_replaceable(node)) {
+            *old = new;
+        }
     }
 
     /// Get iterator over the k-bucket, sorting the k-bucket entries in increasing order
@@ -112,6 +107,7 @@ impl KBucket {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::PeerId;
 
     #[test]
     fn closest_iter() {
@@ -187,5 +183,19 @@ mod tests {
         }
 
         assert_eq!(num_peers, 3usize);
+    }
+
+    #[test]
+    fn lookups_do_not_take_slots() {
+        let mut bucket = KBucket::new();
+
+        for _ in 0..K_VALUE {
+            assert!(std::matches!(
+                bucket.entry(Key::from(PeerId::random())),
+                KBucketEntry::Vacant(_)
+            ));
+        }
+
+        assert!(bucket.nodes.is_empty());
     }
 }

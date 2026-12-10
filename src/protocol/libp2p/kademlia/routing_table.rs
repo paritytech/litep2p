@@ -213,7 +213,7 @@ impl RoutingTable {
                 entry.push_addresses(addresses);
                 entry.connection = connection;
             }
-            mut entry @ KBucketEntry::Vacant(_) => {
+            entry @ KBucketEntry::Vacant(_) => {
                 entry.insert(KademliaPeer::new(peer, addresses, connection));
             }
             KBucketEntry::LocalNode => tracing::warn!(
@@ -339,7 +339,7 @@ mod tests {
         for _ in 0..60 {
             let peer = PeerId::random();
             let key = Key::from(peer);
-            let mut entry = table.entry(key.clone());
+            let entry = table.entry(key.clone());
             entry.insert(KademliaPeer::new(peer, vec![], ConnectionType::Connected));
         }
 
@@ -385,7 +385,7 @@ mod tests {
 
         let peer = PeerId::random();
         let key = Key::from(peer);
-        let mut test = table.entry(key.clone());
+        let test = table.entry(key.clone());
         let addresses = vec![];
 
         assert!(std::matches!(test, KBucketEntry::Vacant(_)));
@@ -434,7 +434,7 @@ mod tests {
         // add 20 nodes to the same k-bucket
         for _ in 0..20 {
             let (key, peer) = random_peer(&mut rng, own_key.clone(), 254);
-            let mut entry = table.entry(key.clone());
+            let entry = table.entry(key.clone());
 
             assert!(std::matches!(entry, KBucketEntry::Vacant(_)));
             entry.insert(KademliaPeer::new(peer, vec![], ConnectionType::Connected));
@@ -463,7 +463,7 @@ mod tests {
         let peers = (0..20)
             .map(|_| {
                 let (key, peer) = random_peer(&mut rng, own_key.clone(), 253);
-                let mut entry = table.entry(key.clone());
+                let entry = table.entry(key.clone());
 
                 assert!(std::matches!(entry, KBucketEntry::Vacant(_)));
                 entry.insert(KademliaPeer::new(peer, vec![], ConnectionType::Connected));
@@ -491,7 +491,7 @@ mod tests {
         }
 
         // try to add the previously rejected peer again and verify it's added
-        let mut entry = table.entry(key.clone());
+        let entry = table.entry(key.clone());
         assert!(std::matches!(entry, KBucketEntry::Vacant(_)));
         entry.insert(KademliaPeer::new(
             peer,
@@ -525,7 +525,7 @@ mod tests {
         let _peers = (0..19)
             .map(|_| {
                 let (key, peer) = random_peer(&mut rng, own_key.clone(), 252);
-                let mut entry = table.entry(key.clone());
+                let entry = table.entry(key.clone());
 
                 assert!(std::matches!(entry, KBucketEntry::Vacant(_)));
                 entry.insert(KademliaPeer::new(
@@ -545,7 +545,7 @@ mod tests {
         let key_bytes = own_key.for_distance(distance);
         let key = Key::from_bytes(key_bytes, peer);
 
-        let mut entry = table.entry(key.clone());
+        let entry = table.entry(key.clone());
         assert!(std::matches!(entry, KBucketEntry::Vacant(_)));
         entry.insert(KademliaPeer::new(
             peer,
