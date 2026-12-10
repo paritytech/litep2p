@@ -139,28 +139,38 @@ impl KBucket {
     ///
     /// A probed peer answering keeps its slot and the pending peer is dropped.
     pub fn on_connected<K: Clone>(&mut self, key: &Key<K>) -> Option<&mut KademliaPeer> {
-        if self.pending.as_ref().is_some_and(|pending| &pending.probed == key) {
-            self.pending = None;
-        }
+        let node = self.on_seen(key)?;
+        node.connection = ConnectionType::Connected;
+        Some(node)
+    }
+
+    /// Mark the peer as most recently seen without changing its connection state.
+    ///
+    /// A probed peer answering keeps its slot and the pending peer is dropped.
+    pub fn on_seen<K: Clone>(&mut self, key: &Key<K>) -> Option<&mut KademliaPeer> {
+        self.cancel_probe(key);
         self.replace_if_expired();
 
         let Some(index) = self.nodes.iter().position(|node| &node.key == key) else {
             let pending = self.pending.as_mut().filter(|pending| &pending.peer.key == key)?;
-            pending.peer.connection = ConnectionType::Connected;
             return Some(&mut pending.peer);
         };
 
         self.nodes[index..].rotate_left(1);
-
-        let node = self.nodes.last_mut()?;
-        node.connection = ConnectionType::Connected;
-        Some(node)
+        self.nodes.last_mut()
     }
 
     /// Replace the probed peer with the pending peer if `key` is the one being probed.
     pub fn on_probe_failure<K: Clone>(&mut self, key: &Key<K>) {
         if self.pending.as_ref().is_some_and(|pending| &pending.probed == key) {
             self.replace_probed();
+        }
+    }
+
+    /// Drop the pending peer if `key` is the one being probed.
+    pub fn cancel_probe<K: Clone>(&mut self, key: &Key<K>) {
+        if self.pending.as_ref().is_some_and(|pending| &pending.probed == key) {
+            self.pending = None;
         }
     }
 

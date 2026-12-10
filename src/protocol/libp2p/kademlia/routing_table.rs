@@ -173,9 +173,23 @@ impl RoutingTable {
     }
 
     /// Mark the peer as connected and most recently seen.
-    fn on_connected(&mut self, key: Key<PeerId>) -> Option<&mut KademliaPeer> {
+    pub fn on_connected(&mut self, key: Key<PeerId>) -> Option<&mut KademliaPeer> {
         let index = BucketIndex::new(&self.local_key.distance(&key))?;
         self.buckets[index.get()].on_connected(&key)
+    }
+
+    /// Mark the peer as most recently seen without changing its connection state.
+    pub fn on_seen(&mut self, key: Key<PeerId>) {
+        if let Some(index) = BucketIndex::new(&self.local_key.distance(&key)) {
+            self.buckets[index.get()].on_seen(&key);
+        }
+    }
+
+    /// Keep the probed peer and drop the peer waiting for its slot.
+    pub fn cancel_probe(&mut self, key: Key<PeerId>) {
+        if let Some(index) = BucketIndex::new(&self.local_key.distance(&key)) {
+            self.buckets[index.get()].cancel_probe(&key);
+        }
     }
 
     /// Add known peer to [`RoutingTable`].
