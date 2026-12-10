@@ -132,7 +132,8 @@ impl ProtocolRegistry {
         protocols.connections.clone()
     }
 
-    /// Track an established connection and return the protocols that must be told about it.
+    /// Start tracking an established connection and return the protocols
+    /// that must be told about it.
     pub fn add_connection(
         &self,
         peer: PeerId,
