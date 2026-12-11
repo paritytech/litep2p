@@ -476,7 +476,6 @@ mod tests {
                 Vec::new(),
                 substream_id,
                 permit,
-                SubstreamKeepAlive::No,
             )
             .await;
         expire_opening_deadlines(connection);
