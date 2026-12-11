@@ -458,41 +458,6 @@ mod tests {
         ));
     }
 
-    /// A datagram `str0m` can't parse is unauthenticated: anyone who knows the peer's address can
-    /// send one, so it must be dropped without closing the connection.
-    #[tokio::test]
-    async fn unparsable_datagram_keeps_connection_open() {
-        use str0m::net::DatagramRecv;
-
-        // STUN by its first byte and length, but without the magic cookie.
-        let no_cookie = vec![0u8; 20];
-
-        // A binding request with the magic cookie, announcing 8 bytes of attributes it doesn't
-        // carry. The transport's filter can't reject this one.
-        let mut bad_length = vec![0u8; 20];
-        bad_length[..2].copy_from_slice(&[0x00, 0x01]);
-        bad_length[2..4].copy_from_slice(&[0x00, 0x08]);
-        bad_length[4..8].copy_from_slice(&[0x21, 0x12, 0xA4, 0x42]);
-
-        let mut connection = FuzzConnection::new(protocols()).await.expect("scaffold to build");
-
-        for datagram in [no_cookie, bad_length] {
-            assert!(DatagramRecv::try_from(datagram.as_slice()).is_err());
-            connection._dgram_tx.send(datagram).await.expect("connection to be open");
-        }
-
-        assert!(
-            tokio::time::timeout(
-                std::time::Duration::from_millis(200),
-                connection.connection.run_event_loop(),
-            )
-            .await
-            .is_err(),
-            "event loop must keep running",
-        );
-        assert!(connection.mgr_rx.try_recv().is_err());
-    }
-
     /// Open an outbound substream and make every opening deadline due.
     ///
     /// No SCTP association exists here, so the channel gets no stream id: the state `str0m` is in

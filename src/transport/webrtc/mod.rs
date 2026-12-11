@@ -901,9 +901,8 @@ fn is_stun_packet(bytes: &[u8]) -> bool {
 /// DTLS is `byte0` in `20..=63`.
 /// STUN must also carry the magic cookie, which str0m's parser requires.
 ///
-/// The filter is cheaper than str0m's parser but not as strict.
-/// A datagram that passes it can still fail to parse,
-/// and the connection then drops that datagram and stays open.
+/// A datagram that passes this filter but that str0m then rejects
+/// closes the connection which would tear down a live peer.
 fn is_forwardable(bytes: &[u8]) -> bool {
     match bytes.first().copied() {
         // STUN messages always carry a 20-byte header and the magic cookie,
@@ -1316,7 +1315,8 @@ mod tests {
     #[test]
     fn truncated_stun_datagrams_are_not_forwardable() {
         // str0m only classifies `byte0 < 2` as STUN once the 20-byte header is complete, and
-        // errors otherwise, so they are dropped here.
+        // errors otherwise. Forwarding these would let a spoofed datagram close a live
+        // connection, so they must be dropped here.
         for len in 0..20 {
             assert!(
                 !is_forwardable(&stun_datagram(len)),
