@@ -462,11 +462,11 @@ mod tests {
         ));
     }
 
-    /// Open an outbound substream and make every opening deadline due.
+    /// Open an outbound substream.
     ///
     /// No SCTP association exists here, so the channel gets no stream id: the state `str0m` is in
     /// once a peer holds every id.
-    async fn open_substream_past_deadline(connection: &mut FuzzConnection) -> ChannelId {
+    async fn open_substream(connection: &mut FuzzConnection) {
         let permit = connection.connection.protocol_set.try_get_permit().expect("permit");
         let substream_id = connection.connection.protocol_set.next_substream_id();
         connection
@@ -478,6 +478,11 @@ mod tests {
                 permit,
             )
             .await;
+    }
+
+    /// Open an outbound substream and make every opening deadline due.
+    async fn open_substream_past_deadline(connection: &mut FuzzConnection) -> ChannelId {
+        open_substream(connection).await;
         expire_opening_deadlines(connection);
 
         *connection.connection.pending_outbound.keys().next().expect("pending channel")
@@ -498,7 +503,7 @@ mod tests {
         let mut connection = FuzzConnection::new(protocols()).await.expect("scaffold to build");
         let channel_id = open_substream_past_deadline(&mut connection).await;
 
-        // The channel is closed first, and gets a full timeout to be reported.
+        // The channel is closed first, and gets `CHANNEL_CLOSE_TIMEOUT` to be reported.
         assert!(connection.connection.drain_opening_deadlines().await);
         assert!(connection.connection.pending_outbound.contains_key(&channel_id));
         assert!(connection.connection.opening_timed_out.contains(&channel_id));
@@ -549,6 +554,24 @@ mod tests {
         assert!(connection.connection.drain_opening_deadlines().await);
         assert!(connection.connection.opening_deadlines.is_empty());
         assert!(connection.connection.pending_outbound.is_empty());
+    }
+
+    /// The wait for a close report is longer than the opening timeout, so a channel opened
+    /// during that wait is due first and must not queue behind it.
+    #[tokio::test]
+    async fn opening_deadlines_stay_sorted() {
+        let mut connection = FuzzConnection::new(protocols()).await.expect("scaffold to build");
+        let closed = open_substream_past_deadline(&mut connection).await;
+
+        // Closes the channel and starts the wait for its report.
+        assert!(connection.connection.drain_opening_deadlines().await);
+        open_substream(&mut connection).await;
+
+        let deadlines = &connection.connection.opening_deadlines;
+        assert_eq!(deadlines.len(), 2);
+        assert_ne!(deadlines[0].0, closed);
+        assert_eq!(deadlines[1].0, closed);
+        assert!(deadlines[0].1 < deadlines[1].1);
     }
 
     #[tokio::test]
