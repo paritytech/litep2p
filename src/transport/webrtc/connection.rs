@@ -1598,6 +1598,10 @@ impl WebRtcConnection {
             // the channel never got an SCTP stream id. That only happens once the peer holds
             // every id, and `str0m` then neither closes the channel nor stops retrying the
             // allocation. Only closing the connection releases the substream and its permit.
+            //
+            // Until then `str0m` asks for an immediate wakeup on every poll, so this task spins
+            // for both timeouts. Ending the spin sooner needs a fix in `str0m`, which should not
+            // re-arm its timer after a failed allocation.
             if pending_outbound && self.opening_timed_out.contains(&channel_id) {
                 tracing::debug!(
                     target: LOG_TARGET,
