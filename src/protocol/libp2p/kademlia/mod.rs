@@ -301,7 +301,7 @@ impl Kademlia {
             });
         }
 
-        if let KBucketEntry::Occupied(entry) = self.routing_table.entry(Key::from(peer)) {
+        if let Some(entry) = self.routing_table.get_mut(&Key::from(peer)) {
             entry.connection = ConnectionType::NotConnected;
         }
     }
@@ -1655,6 +1655,26 @@ mod tests {
 
         // Check the local storage should not get updated.
         assert!(kademlia.store.get(&key).is_none());
+    }
+
+    #[tokio::test]
+    async fn inbound_peers_leave_no_routing_table_entry() {
+        let (mut kademlia, _context, _manager) = make_kademlia();
+        let address = Multiaddr::from_str("/ip4/127.0.0.1/udp/1/quic-v1/webtransport").unwrap();
+
+        for _ in 0..100 {
+            let peer = PeerId::random();
+            kademlia.on_connection_established(
+                peer,
+                Endpoint::Listener {
+                    address: address.clone(),
+                    connection_id: ConnectionId::from(0),
+                },
+            );
+            kademlia.disconnect_peer(peer, None).await;
+        }
+
+        assert_eq!(kademlia.routing_table.len(), 0);
     }
 
     #[tokio::test]
