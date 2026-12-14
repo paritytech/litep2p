@@ -123,7 +123,11 @@ impl KBucket {
             return None;
         }
 
-        let probed = self.nodes.iter().find(|node| is_replaceable(node))?;
+        let probed = self
+            .nodes
+            .iter()
+            .find(|node| node.connection == ConnectionType::CannotConnect)
+            .or_else(|| self.nodes.iter().find(|node| is_replaceable(node)))?;
         let peer = probed.peer;
         self.pending = Some(Pending {
             peer: new,
@@ -356,6 +360,21 @@ mod tests {
             bucket.entry(Key::from(PeerId::random())),
             KBucketEntry::NoSlot
         ));
+    }
+
+    #[test]
+    fn full_bucket_probes_unreachable_peer_first() {
+        let (mut bucket, peers) = full_bucket(ConnectionType::NotConnected);
+        bucket.nodes[5].connection = ConnectionType::CannotConnect;
+
+        let pending = PeerId::random();
+        let probed = bucket.entry(Key::from(pending)).insert(KademliaPeer::new(
+            pending,
+            vec![],
+            ConnectionType::Connected,
+        ));
+
+        assert_eq!(probed, Some(peers[5]));
     }
 
     #[test]

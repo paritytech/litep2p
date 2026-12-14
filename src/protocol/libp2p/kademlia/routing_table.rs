@@ -202,8 +202,8 @@ impl RoutingTable {
     ///  - the local node is being added
     ///  - the k-bucket is full and has a peer pending or no disconnected peers
     ///
-    /// If the k-bucket is full, the peer is kept pending and the least recently seen disconnected
-    /// peer is returned to be probed.
+    /// If the k-bucket is full, the peer is kept pending and a disconnected peer is returned to be
+    /// probed: the least recently seen unreachable one, else the least recently seen one.
     pub fn add_known_peer(
         &mut self,
         peer: PeerId,
