@@ -124,7 +124,8 @@ impl RoutingTable {
 
     /// Update the addresses of the peer on dial failures.
     ///
-    /// The addresses are updated with a negative score making them subject to removal.
+    /// The addresses are updated with a negative score making them subject to removal, and a
+    /// disconnected peer is marked as `CannotConnect`.
     /// If the peer was being probed, it is replaced by the peer waiting for its slot.
     pub fn on_dial_failure(&mut self, key: Key<PeerId>, addresses: &[Multiaddr]) {
         tracing::trace!(
@@ -145,6 +146,10 @@ impl RoutingTable {
                     address.clone(),
                     scores::CONNECTION_FAILURE,
                 ));
+            }
+
+            if entry.connection != ConnectionType::Connected {
+                entry.connection = ConnectionType::CannotConnect;
             }
         }
 
@@ -589,6 +594,30 @@ mod tests {
             vec!["/ip6/::1/tcp/8888".parse().unwrap()],
             ConnectionType::CanConnect,
         ));
+    }
+
+    #[test]
+    fn failed_dial_marks_disconnected_peer_unreachable() {
+        let mut table = RoutingTable::new(Key::from(PeerId::random()));
+        let address: Multiaddr = "/ip6/::1/tcp/8888".parse().unwrap();
+        let disconnected = PeerId::random();
+        let connected = PeerId::random();
+
+        table.add_known_peer(
+            disconnected,
+            vec![address.clone()],
+            ConnectionType::NotConnected,
+        );
+        table.add_known_peer(connected, vec![address], ConnectionType::Connected);
+        table.on_dial_failure(Key::from(disconnected), &[]);
+        table.on_dial_failure(Key::from(connected), &[]);
+
+        let mut connection = |peer| match table.entry(Key::from(peer)) {
+            KBucketEntry::Occupied(entry) => entry.connection,
+            state => panic!("invalid state for `KBucketEntry`: {state:?}"),
+        };
+        assert_eq!(connection(disconnected), ConnectionType::CannotConnect);
+        assert_eq!(connection(connected), ConnectionType::Connected);
     }
 
     #[test]
