@@ -235,21 +235,24 @@ impl Kademlia {
         addresses: Vec<Multiaddr>,
         connection: ConnectionType,
     ) {
-        let Some(probed) = self.routing_table.add_known_peer(peer, addresses, connection) else {
-            return;
-        };
+        if let Some(probed) = self.routing_table.add_known_peer(peer, addresses, connection) {
+            self.probe(probed);
+        }
+    }
 
-        match self.service.dial(&probed) {
+    /// Dial a routing table peer to check that it is still reachable.
+    fn probe(&mut self, peer: PeerId) {
+        match self.service.dial(&peer) {
             Ok(()) => {}
             Err(ImmediateDialError::AlreadyConnected) => {
-                self.routing_table.on_seen(Key::from(probed));
+                self.routing_table.on_seen(Key::from(peer));
             }
             Err(ImmediateDialError::NoAddressAvailable) => {
-                self.routing_table.on_dial_failure(Key::from(probed), &[]);
+                self.routing_table.on_dial_failure(Key::from(peer), &[]);
             }
             Err(error) => {
-                tracing::debug!(target: LOG_TARGET, ?probed, ?error, "failed to probe peer");
-                self.routing_table.cancel_probe(Key::from(probed));
+                tracing::debug!(target: LOG_TARGET, ?peer, ?error, "failed to probe peer");
+                self.routing_table.cancel_probe(Key::from(peer));
             }
         }
     }
