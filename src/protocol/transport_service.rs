@@ -362,6 +362,11 @@ impl TransportService {
         self.transport_handle.listen_addresses()
     }
 
+    /// Check if the protocol has an open connection to `peer`.
+    pub(crate) fn is_connected(&self, peer: &PeerId) -> bool {
+        self.connections.contains_key(peer)
+    }
+
     /// Get the protocols currently advertised to remote peers.
     pub(crate) fn advertised_protocols(&self) -> Vec<ProtocolName> {
         self.transport_handle.advertised_protocols()
