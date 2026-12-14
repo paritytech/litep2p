@@ -127,6 +127,7 @@ impl PeerContext {
 /// Main Kademlia object.
 pub(crate) struct Kademlia {
     /// Transport service.
+    // Must precede `event_tx`: names are unregistered before `KademliaHandle::shutdown` returns.
     service: TransportService,
 
     /// Local Kademlia key.
@@ -149,6 +150,9 @@ pub(crate) struct Kademlia {
 
     /// Replication factor.
     replication_factor: usize,
+
+    /// Maximum size of a message.
+    max_message_size: usize,
 
     /// Record store.
     store: MemoryStore,
@@ -215,6 +219,7 @@ impl Kademlia {
             record_ttl: config.record_ttl,
             remote_address_mode: config.remote_address_mode,
             replication_factor: config.replication_factor,
+            max_message_size: config.max_message_size,
             engine: QueryEngine::new(local_peer_id, config.replication_factor, PARALLELISM_FACTOR),
         }
     }
@@ -238,7 +243,8 @@ impl Kademlia {
             return;
         };
 
-        // Defensive: keep any substreams already tracked for the peer instead of dropping them.
+        // A runtime instance learns about existing connections before the queued event arrives and
+        // may have already opened substreams to the peer.
         let mut context = self.peers.remove(&peer).unwrap_or_default();
 
         for action in actions {
@@ -462,6 +468,17 @@ impl Kademlia {
         }
     }
 
+    /// Send `response` to an inbound request, or drop the substream if it didn't fit into a
+    /// message.
+    fn send_response(&mut self, peer: PeerId, response: Option<Vec<u8>>, substream: Substream) {
+        let Some(response) = response else {
+            tracing::warn!(target: LOG_TARGET, ?peer, "response exceeds the maximum message size");
+            return;
+        };
+
+        self.executor.send_message(peer, None, response.into(), substream);
+    }
+
     /// Handle received message.
     async fn on_message_received(
         &mut self,
@@ -515,12 +532,13 @@ impl Kademlia {
                             "handle `FIND_NODE` request",
                         );
 
-                        let message = KademliaMessage::find_node_response(
+                        let response = KademliaMessage::find_node_response(
                             &target,
                             self.routing_table
                                 .closest(&Key::new(target.as_ref()), self.replication_factor),
+                            self.max_message_size,
                         );
-                        self.executor.send_message(peer, None, message.into(), substream);
+                        self.send_response(peer, response, substream);
                     }
                 }
             }
@@ -607,9 +625,13 @@ impl Kademlia {
                             .routing_table
                             .closest(&Key::new(key.as_ref()), self.replication_factor);
 
-                        let message =
-                            KademliaMessage::get_value_response(key, closest_peers, value);
-                        self.executor.send_message(peer, None, message.into(), substream);
+                        let response = KademliaMessage::get_value_response(
+                            key,
+                            closest_peers,
+                            value,
+                            self.max_message_size,
+                        );
+                        self.send_response(peer, response, substream);
                     }
                     (None, None) => tracing::debug!(
                         target: LOG_TARGET,
@@ -736,9 +758,12 @@ impl Kademlia {
                             .routing_table
                             .closest(&Key::new(key.as_ref()), self.replication_factor);
 
-                        let message =
-                            KademliaMessage::get_providers_response(providers, &closer_peers);
-                        self.executor.send_message(peer, None, message.into(), substream);
+                        let response = KademliaMessage::get_providers_response(
+                            providers,
+                            &closer_peers,
+                            self.max_message_size,
+                        );
+                        self.send_response(peer, response, substream);
                     }
                     (None, None) => tracing::debug!(
                         target: LOG_TARGET,
@@ -1056,6 +1081,15 @@ impl Kademlia {
 
     /// [`Kademlia`] event loop.
     pub async fn run(mut self) -> crate::Result<()> {
+        let result = self.event_loop().await;
+
+        // `KademliaHandle::shutdown` returns once `event_tx` is dropped, so unregister first
+        drop(self.service);
+        drop(self.event_tx);
+        result
+    }
+
+    async fn event_loop(&mut self) -> crate::Result<()> {
         tracing::debug!(target: LOG_TARGET, "starting kademlia event loop");
 
         loop {
@@ -1467,7 +1501,11 @@ mod tests {
         ConnectionId,
     };
     use multiaddr::Protocol;
-    use std::{collections::VecDeque, str::FromStr, task::Poll};
+    use std::{
+        collections::{HashSet, VecDeque},
+        str::FromStr,
+        task::Poll,
+    };
     use tokio::sync::mpsc::channel;
 
     #[allow(unused)]
@@ -1507,6 +1545,7 @@ mod tests {
             known_peers: HashMap::new(),
             codec: ProtocolCodec::UnsignedVarint(Some(70 * 1024)),
             replication_factor: 20usize,
+            max_message_size: 70 * 1024,
             update_mode: RoutingTableUpdateMode::Automatic,
             mode,
             validation_mode: IncomingRecordValidationMode::Automatic,
@@ -1914,8 +1953,12 @@ mod tests {
         let responder = PeerId::random();
         let mut substream = MockSubstream::new();
         substream.expect_poll_close().times(1).return_once(|_| Poll::Ready(Ok(())));
-        let message =
-            KademliaMessage::find_node_response(PeerId::random().to_bytes(), vec![private, public]);
+        let message = KademliaMessage::find_node_response(
+            PeerId::random().to_bytes(),
+            vec![private, public],
+            usize::MAX,
+        )
+        .unwrap();
         kademlia
             .on_message_received(
                 responder,
@@ -2170,8 +2213,9 @@ mod tests {
                         vec![address],
                         ConnectionType::NotConnected,
                     )],
+                    usize::MAX,
                 )
-                .to_vec(),
+                .unwrap(),
             ),
         ];
 
@@ -2215,7 +2259,9 @@ mod tests {
         let attacker = PeerId::random();
         let record = Record::new(RecordKey::from(vec![1, 2, 3]), vec![4, 5, 6]);
         let flood = KademliaMessage::put_value(record).to_vec();
-        let response = KademliaMessage::find_node_response(PeerId::random().to_bytes(), vec![]);
+        let response =
+            KademliaMessage::find_node_response(PeerId::random().to_bytes(), vec![], usize::MAX)
+                .unwrap();
         let messages =
             std::iter::repeat_n((attacker, None, flood), kademlia.event_tx.max_capacity()).chain(
                 std::iter::once((responder_peer, Some(QueryId(0)), response.to_vec())),
@@ -2242,6 +2288,42 @@ mod tests {
             }
         }
         assert_eq!(routing_table_updates, vec![vec![responder_peer]]);
+    }
+
+    #[tokio::test]
+    async fn connection_reported_after_substream_opened_drains_pending_dials() {
+        let (mut kademlia, _context, _manager) = make_kademlia();
+        let peer = PeerId::random();
+        let (connection_tx, _connection_rx) = channel(64);
+        let connection_id = ConnectionId::from(0usize);
+
+        kademlia.service.on_existing_connection(
+            peer,
+            Endpoint::listener(Multiaddr::empty(), connection_id),
+            ConnectionHandle::new(connection_id, connection_tx),
+        );
+        kademlia
+            .open_substream_or_dial(peer, PeerAction::SendFindNode(QueryId(0)), None)
+            .unwrap();
+        kademlia.pending_dials.insert(peer, vec![PeerAction::SendFindNode(QueryId(1))]);
+
+        let Some(TransportEvent::ConnectionEstablished {
+            peer: connected,
+            endpoint,
+        }) = kademlia.service.next().await
+        else {
+            panic!("expected queued `ConnectionEstablished`");
+        };
+        kademlia.on_connection_established(connected, endpoint);
+
+        assert!(kademlia.pending_dials.is_empty());
+        let queries: HashSet<_> = kademlia.peers[&peer]
+            .pending_actions
+            .values()
+            .map(PeerAction::query_id)
+            .collect();
+        assert_eq!(queries, HashSet::from([QueryId(0), QueryId(1)]));
+        assert_eq!(kademlia.pending_substreams.len(), 2);
     }
 
     #[tokio::test]
@@ -2420,6 +2502,72 @@ mod tests {
         match kademlia.engine.next_action() {
             Some(QueryAction::QueryFailed { query: failed }) => assert_eq!(failed, query),
             action => panic!("unexpected action: {action:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn referred_addresses_dont_overflow_find_node_response() {
+        let (mut kademlia, _context, _manager) = make_kademlia();
+
+        let honest = PeerId::random();
+        let fat = |ports: std::ops::Range<u16>| {
+            let host = "a".repeat(2300);
+            ports
+                .map(|port| Multiaddr::from_str(&format!("/dns/{host}/tcp/{port}")).unwrap())
+                .collect::<Vec<_>>()
+        };
+        let real = Multiaddr::from_str("/ip4/1.1.1.1/tcp/30333").unwrap();
+
+        for addresses in [[vec![real.clone()], fat(0..32)].concat(), fat(32..64)] {
+            kademlia.insert_proven_server(&KademliaPeer::new(
+                honest,
+                addresses,
+                ConnectionType::NotConnected,
+            ));
+        }
+        for _ in 0..19 {
+            kademlia.routing_table.add_known_peer(
+                PeerId::random(),
+                vec![real.clone()],
+                ConnectionType::NotConnected,
+            );
+        }
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut substream = MockSubstream::new();
+        substream.expect_poll_ready().times(1).return_once(|_| Poll::Ready(Ok(())));
+        substream.expect_start_send().times(1).return_once(move |response| {
+            tx.send(response).unwrap();
+            Ok(())
+        });
+        substream.expect_poll_flush().times(1).return_once(|_| Poll::Ready(Ok(())));
+
+        let requester = PeerId::random();
+        kademlia
+            .on_message_received(
+                requester,
+                None,
+                BytesMut::from(&KademliaMessage::find_node(honest.to_bytes())[..]),
+                Substream::new_mock(requester, SubstreamId::from(0usize), Box::new(substream)),
+            )
+            .await
+            .unwrap();
+        assert!(std::matches!(
+            kademlia.executor.next().await,
+            Some(QueryContext {
+                result: QueryResult::SendSuccess { .. },
+                ..
+            })
+        ));
+
+        let response = rx.try_recv().unwrap();
+        assert!(response.len() <= kademlia.max_message_size);
+        match KademliaMessage::from_bytes(BytesMut::from(&response[..]), 20) {
+            Some(KademliaMessage::FindNode { peers, .. }) => {
+                assert_eq!(peers.len(), 20);
+                assert_eq!(peers[0].peer, honest);
+            }
+            message => panic!("unexpected message: {message:?}"),
         }
     }
 }

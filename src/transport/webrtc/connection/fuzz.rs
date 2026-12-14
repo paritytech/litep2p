@@ -247,7 +247,11 @@ impl FuzzConnection {
             .ok_or(Error::ConnectionClosed)?;
 
         let substream_id = self.connection.protocol_set.next_substream_id();
-        let codec = self.connection.protocol_set.protocol_codec(&protocol);
+        let codec = self
+            .connection
+            .protocol_set
+            .protocol_codec(&protocol)
+            .ok_or(Error::ProtocolNotSupported(protocol.to_string()))?;
         let _permit =
             self.connection.protocol_set.try_get_permit().ok_or(Error::ConnectionClosed)?;
         let (substream, handle) = WebRtcSubstream::new();
@@ -455,6 +459,40 @@ mod tests {
         assert!(matches!(
             connection.mgr_rx.try_recv(),
             Ok(TransportManagerEvent::ConnectionClosed { .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn inbound_channels_past_the_cap_are_closed() {
+        let mut connection = FuzzConnection::new(protocols()).await.expect("scaffold to build");
+
+        for _ in 0..MAX_CHANNELS {
+            connection
+                .open_negotiated_channel(ProtocolName::from("/ipfs/ping/1.0.0"))
+                .expect("negotiated channel to install");
+        }
+
+        let rejected = connection.open_channel().await.expect("channel to open");
+        let rejected_id = connection.channels[rejected].0;
+        assert!(matches!(
+            connection.connection.channels.get(&rejected_id),
+            Some(ChannelState::Closing)
+        ));
+        assert!(connection.connection.opening_deadlines.is_empty());
+
+        let frame = WebRtcMessage::encode(b"payload".to_vec(), None);
+        connection.inbound(rejected, frame).await.expect("data to be discarded");
+        assert_eq!(connection.buffer_count(), 0);
+
+        // Closing channels free their slots.
+        connection.close_channel(rejected).await.expect("channel to close");
+        connection.close_channel(0).await.expect("channel to close");
+
+        let index = connection.open_channel().await.expect("channel to open");
+        let channel_id = connection.channels[index].0;
+        assert!(matches!(
+            connection.connection.channels.get(&channel_id),
+            Some(ChannelState::InboundOpening { .. })
         ));
     }
 
