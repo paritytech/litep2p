@@ -261,6 +261,9 @@ impl Kademlia {
     fn probe(&mut self, peer: PeerId) {
         match self.service.dial(&peer) {
             Ok(()) => {}
+            Err(ImmediateDialError::AlreadyConnected) if self.service.is_connected(&peer) => {
+                self.routing_table.on_connected(Key::from(peer));
+            }
             Err(ImmediateDialError::AlreadyConnected) => {
                 self.routing_table.on_seen(Key::from(peer));
             }
@@ -2882,6 +2885,33 @@ mod tests {
         assert_eq!(
             connection(&mut kademlia, peer),
             ConnectionType::NotConnected
+        );
+    }
+
+    #[tokio::test]
+    async fn probed_peer_connected_to_kademlia_is_marked_connected() {
+        let (mut kademlia, _manager, connected) = make_kademlia_with_connected_peer().await;
+        let address = Multiaddr::from_str("/ip4/1.1.1.1/tcp/30333").unwrap();
+        let peers = peers_in_last_bucket(&kademlia, 20);
+        let (connection_tx, _connection_rx) = channel(64);
+        let connection_id = ConnectionId::from(0usize);
+
+        kademlia.service.on_existing_connection(
+            connected,
+            Endpoint::listener(Multiaddr::empty(), connection_id),
+            ConnectionHandle::new(connection_id, connection_tx),
+        );
+        kademlia.add_known_peer(connected, vec![address.clone()], ConnectionType::Connected);
+        for peer in &peers[..19] {
+            kademlia.add_known_peer(*peer, vec![address.clone()], ConnectionType::NotConnected);
+        }
+        kademlia.disconnect_peer(connected, Some(QueryId(0))).await;
+
+        kademlia.add_known_peer(peers[19], vec![address], ConnectionType::NotConnected);
+        assert!(!in_routing_table(&mut kademlia, peers[19]));
+        assert_eq!(
+            connection(&mut kademlia, connected),
+            ConnectionType::Connected
         );
     }
 
