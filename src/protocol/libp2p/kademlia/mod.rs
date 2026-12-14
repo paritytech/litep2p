@@ -43,7 +43,10 @@ use crate::{
 use bytes::{Bytes, BytesMut};
 use futures::StreamExt;
 use multiaddr::Multiaddr;
-use tokio::sync::mpsc::{error::TrySendError, Receiver, Sender};
+use tokio::{
+    sync::mpsc::{error::TrySendError, Receiver, Sender},
+    time::MissedTickBehavior,
+};
 
 use std::{
     collections::HashMap,
@@ -67,6 +70,12 @@ const LOG_TARGET: &str = "litep2p::ipfs::kademlia";
 
 /// Parallelism factor, `α`.
 const PARALLELISM_FACTOR: usize = 3;
+
+/// How often disconnected routing table peers are dialed to check that they are still reachable.
+const REVALIDATION_INTERVAL: Duration = Duration::from_secs(60);
+
+/// Number of k-buckets whose least recently seen disconnected peer is dialed each round.
+const REVALIDATED_BUCKETS: usize = 4;
 
 mod bucket;
 mod config;
@@ -254,6 +263,12 @@ impl Kademlia {
                 tracing::debug!(target: LOG_TARGET, ?peer, ?error, "failed to probe peer");
                 self.routing_table.cancel_probe(Key::from(peer));
             }
+        }
+    }
+
+    fn revalidate(&mut self) {
+        for peer in self.routing_table.peers_to_revalidate(REVALIDATED_BUCKETS) {
+            self.probe(peer);
         }
     }
 
@@ -1129,6 +1144,12 @@ impl Kademlia {
     async fn event_loop(&mut self) -> crate::Result<()> {
         tracing::debug!(target: LOG_TARGET, "starting kademlia event loop");
 
+        let mut revalidation = tokio::time::interval_at(
+            tokio::time::Instant::now() + REVALIDATION_INTERVAL,
+            REVALIDATION_INTERVAL,
+        );
+        revalidation.set_missed_tick_behavior(MissedTickBehavior::Delay);
+
         loop {
             // poll `QueryEngine` for next actions.
             while let Some(action) = self.engine.next_action() {
@@ -1510,7 +1531,8 @@ impl Kademlia {
                         );
                     }
                     None => {}
-                }
+                },
+                _ = revalidation.tick() => self.revalidate(),
             }
         }
     }
@@ -2646,6 +2668,21 @@ mod tests {
         assert_eq!(
             connection(&mut kademlia, closed),
             ConnectionType::NotConnected
+        );
+    }
+
+    #[tokio::test]
+    async fn revalidation_marks_undialable_peer_unreachable() {
+        let (mut kademlia, _context, _manager) = make_kademlia();
+        let address = Multiaddr::from_str("/ip4/1.1.1.1/tcp/30333").unwrap();
+        let peer = PeerId::random();
+
+        kademlia.add_known_peer(peer, vec![address], ConnectionType::NotConnected);
+        kademlia.revalidate();
+
+        assert_eq!(
+            connection(&mut kademlia, peer),
+            ConnectionType::CannotConnect
         );
     }
 

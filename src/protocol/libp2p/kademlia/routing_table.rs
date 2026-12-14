@@ -47,6 +47,9 @@ pub struct RoutingTable {
 
     /// K-buckets.
     buckets: Vec<KBucket>,
+
+    /// Next k-bucket to revalidate.
+    next_revalidated: usize,
 }
 
 /// A (type-safe) index into a `KBucketsTable`, i.e. a non-negative integer in the
@@ -105,6 +108,7 @@ impl RoutingTable {
         RoutingTable {
             local_key,
             buckets: (0..NUM_BUCKETS).map(|_| KBucket::new()).collect(),
+            next_revalidated: 0,
         }
     }
 
@@ -265,6 +269,22 @@ impl RoutingTable {
         }
 
         None
+    }
+
+    /// Get the least recently seen disconnected peer of the next `count` k-buckets that have one.
+    pub fn peers_to_revalidate(&mut self, count: usize) -> Vec<PeerId> {
+        let mut peers = Vec::with_capacity(count);
+
+        for _ in 0..NUM_BUCKETS {
+            if peers.len() == count {
+                break;
+            }
+
+            peers.extend(self.buckets[self.next_revalidated].peer_to_revalidate());
+            self.next_revalidated = (self.next_revalidated + 1) % NUM_BUCKETS;
+        }
+
+        peers
     }
 
     /// Get `limit` closest peers to `target` from the k-buckets.
@@ -618,6 +638,31 @@ mod tests {
         };
         assert_eq!(connection(disconnected), ConnectionType::CannotConnect);
         assert_eq!(connection(connected), ConnectionType::Connected);
+    }
+
+    #[test]
+    fn revalidation_visits_buckets_in_turn() {
+        let mut rng = rand::thread_rng();
+        let own_key = Key::from(PeerId::random());
+        let mut table = RoutingTable::new(own_key.clone());
+
+        let mut insert = |table: &mut RoutingTable, bucket, connection| {
+            let (key, peer) = random_peer(&mut rng, own_key.clone(), bucket);
+            let mut node = KademliaPeer::new(peer, vec![], connection);
+            node.key = key.clone();
+            table.entry(key).insert(node);
+            peer
+        };
+
+        insert(&mut table, 250, ConnectionType::Connected);
+        let first = insert(&mut table, 250, ConnectionType::NotConnected);
+        insert(&mut table, 250, ConnectionType::NotConnected);
+        insert(&mut table, 251, ConnectionType::CannotConnect);
+        let second = insert(&mut table, 252, ConnectionType::NotConnected);
+        let third = insert(&mut table, 253, ConnectionType::NotConnected);
+
+        assert_eq!(table.peers_to_revalidate(2), vec![first, second]);
+        assert_eq!(table.peers_to_revalidate(2), vec![third, first]);
     }
 
     #[test]
