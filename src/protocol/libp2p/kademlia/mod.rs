@@ -305,9 +305,9 @@ impl Kademlia {
     /// Peer is disconnected either because the substream was detected closed
     /// or because the connection was closed.
     ///
-    /// The peer is kept in the routing table but its connection state is set
-    /// as `NotConnected`, meaning it can be evicted from a k-bucket if another
-    /// peer that shares the bucket connects.
+    /// The peer is kept in the routing table but its connection state is set as `NotConnected`,
+    /// or `CannotConnect` if it failed `query`, meaning it can be evicted from a k-bucket if it
+    /// fails a probe when another peer that shares the bucket connects.
     async fn disconnect_peer(&mut self, peer: PeerId, query: Option<QueryId>) {
         tracing::trace!(target: LOG_TARGET, ?peer, ?query, "disconnect peer");
 
@@ -332,7 +332,11 @@ impl Kademlia {
         }
 
         if let KBucketEntry::Occupied(entry) = self.routing_table.entry(Key::from(peer)) {
-            entry.connection = ConnectionType::NotConnected;
+            if query.is_some() {
+                entry.connection = ConnectionType::CannotConnect;
+            } else if entry.connection == ConnectionType::Connected {
+                entry.connection = ConnectionType::NotConnected;
+            }
         }
     }
 
@@ -2607,6 +2611,41 @@ mod tests {
         }
     }
 
+    fn connection(kademlia: &mut Kademlia, peer: PeerId) -> ConnectionType {
+        match kademlia.routing_table.entry(Key::from(peer)) {
+            KBucketEntry::Occupied(entry) => entry.connection,
+            state => panic!("invalid state for `KBucketEntry`: {state:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn peer_failing_query_stays_unreachable_after_disconnect() {
+        let (mut kademlia, _context, _manager) = make_kademlia();
+        let address = Multiaddr::from_str("/ip4/1.1.1.1/tcp/30333").unwrap();
+        let failed = PeerId::random();
+        let closed = PeerId::random();
+
+        kademlia.add_known_peer(failed, vec![address.clone()], ConnectionType::Connected);
+        kademlia.add_known_peer(closed, vec![address], ConnectionType::Connected);
+
+        kademlia.disconnect_peer(failed, Some(QueryId(0))).await;
+        assert_eq!(
+            connection(&mut kademlia, failed),
+            ConnectionType::CannotConnect
+        );
+
+        kademlia.disconnect_peer(failed, None).await;
+        kademlia.disconnect_peer(closed, None).await;
+        assert_eq!(
+            connection(&mut kademlia, failed),
+            ConnectionType::CannotConnect
+        );
+        assert_eq!(
+            connection(&mut kademlia, closed),
+            ConnectionType::NotConnected
+        );
+    }
+
     fn peers_in_last_bucket(kademlia: &Kademlia, count: usize) -> Vec<PeerId> {
         std::iter::repeat_with(PeerId::random)
             .filter(|peer| kademlia.local_key.distance(&Key::from(*peer)).ilog2() == Some(255))
@@ -2728,10 +2767,9 @@ mod tests {
         assert!(!in_routing_table(&mut kademlia, peers[0]));
         assert!(in_routing_table(&mut kademlia, peers[20]));
 
-        match kademlia.routing_table.entry(Key::from(probed)) {
-            KBucketEntry::Occupied(entry) =>
-                assert_eq!(entry.connection, ConnectionType::NotConnected),
-            state => panic!("invalid state for `KBucketEntry`: {state:?}"),
-        }
+        assert_eq!(
+            connection(&mut kademlia, probed),
+            ConnectionType::NotConnected
+        );
     }
 }
