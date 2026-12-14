@@ -417,7 +417,7 @@ impl WebRtcTransport {
                 ?addrs,
                 first_byte = buffer.first().copied(),
                 len = buffer.len(),
-                "dropping non-STUN/DTLS datagram",
+                "dropping invalid datagram",
             );
 
             return Ok(false);
@@ -900,16 +900,41 @@ fn is_stun_packet(bytes: &[u8]) -> bool {
 /// STUN is `byte0 < 2` with a full 20-byte header,
 /// DTLS is `byte0` in `20..=63`.
 ///
-/// A datagram that passes this filter but that str0m then rejects
-/// closes the connection which would tear down a live peer.
+/// A STUN datagram passing this filter can still fail to parse, the connection drops it.
 fn is_forwardable(bytes: &[u8]) -> bool {
     match bytes.first().copied() {
         // STUN messages always carry a 20-byte header,
         // shorter ones are rejected by str0m.
         Some(0..=1) => bytes.len() >= 20,
-        Some(20..=63) => true,
+        Some(20..=63) => !has_short_encrypted_record(bytes),
         _ => false,
     }
+}
+
+/// Check whether a DTLS datagram carries an encrypted record shorter than any cipher
+/// str0m negotiates can produce.
+///
+/// OpenSSL fails the whole DTLS session on such a record instead of discarding it,
+/// so a single spoofed datagram would close the connection.
+fn has_short_encrypted_record(mut bytes: &[u8]) -> bool {
+    // Content type, version, epoch, sequence number and length.
+    const HEADER_LEN: usize = 13;
+    // AES-GCM explicit nonce and tag, CBC records are always longer.
+    const MIN_ENCRYPTED_LEN: usize = 24;
+
+    while bytes.len() >= HEADER_LEN {
+        let epoch = u16::from_be_bytes([bytes[3], bytes[4]]);
+        let len = u16::from_be_bytes([bytes[11], bytes[12]]) as usize;
+
+        // Epoch 0 records are sent before the keys are negotiated and are not encrypted.
+        if epoch != 0 && len < MIN_ENCRYPTED_LEN {
+            return true;
+        }
+
+        bytes = bytes.get(HEADER_LEN + len..).unwrap_or_default();
+    }
+
+    false
 }
 
 #[cfg(test)]
@@ -1311,8 +1336,7 @@ mod tests {
     #[test]
     fn truncated_stun_datagrams_are_not_forwardable() {
         // str0m only classifies `byte0 < 2` as STUN once the 20-byte header is complete, and
-        // errors otherwise. Forwarding these would let a spoofed datagram close a live
-        // connection, so they must be dropped here.
+        // errors otherwise.
         for len in 0..20 {
             assert!(
                 !is_forwardable(&stun_datagram(len)),
@@ -1323,6 +1347,35 @@ mod tests {
                 "{len}-byte stun datagram should not be forwardable"
             );
         }
+    }
+
+    fn dtls_record(epoch: u16, len: usize) -> Vec<u8> {
+        let mut record = vec![0x17, 0xfe, 0xfd];
+        record.extend_from_slice(&epoch.to_be_bytes());
+        record.extend_from_slice(&[0xff; 6]);
+        record.extend_from_slice(&(len as u16).to_be_bytes());
+        record.resize(13 + len, 0x41);
+        record
+    }
+
+    #[test]
+    fn short_encrypted_dtls_records_are_not_forwardable() {
+        for len in 0..24 {
+            assert!(
+                !is_forwardable(&dtls_record(1, len)),
+                "{len}-byte encrypted record should not be forwardable"
+            );
+        }
+        assert!(is_forwardable(&dtls_record(1, 24)));
+        // Change cipher spec, sent before the keys are in use.
+        assert!(is_forwardable(&dtls_record(0, 1)));
+
+        let mut datagram = dtls_record(0, 1);
+        datagram.extend(dtls_record(1, 24));
+        assert!(is_forwardable(&datagram));
+
+        datagram.extend(dtls_record(1, 1));
+        assert!(!is_forwardable(&datagram));
     }
 
     #[test]

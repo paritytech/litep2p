@@ -1440,16 +1440,17 @@ impl WebRtcConnection {
                         .and_then(|contents| contents.map_err(RtcError::Net))
                         {
                             Ok(contents) => contents,
+                            // The source address of a datagram can be spoofed.
                             Err(error) => {
-                                tracing::debug!(
+                                tracing::trace!(
                                     target: LOG_TARGET,
                                     peer = ?self.peer,
                                     ?error,
                                     datagram_len = datagram.len(),
-                                    "failed to parse inbound datagram, closing connection",
+                                    "failed to parse inbound datagram, dropping it",
                                 );
 
-                                return self.on_connection_closed().await;
+                                continue;
                             }
                         };
 
