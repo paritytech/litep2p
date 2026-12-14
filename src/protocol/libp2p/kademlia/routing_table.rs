@@ -187,10 +187,16 @@ impl RoutingTable {
         self.buckets[index.get()].on_connected(&key)
     }
 
-    /// Mark the peer as most recently seen without changing its connection state.
+    /// Mark the peer as most recently seen and reachable, without marking it connected.
     pub fn on_seen(&mut self, key: Key<PeerId>) {
-        if let Some(index) = BucketIndex::new(&self.local_key.distance(&key)) {
-            self.buckets[index.get()].on_seen(&key);
+        let Some(index) = BucketIndex::new(&self.local_key.distance(&key)) else {
+            return;
+        };
+
+        if let Some(entry) = self.buckets[index.get()].on_seen(&key) {
+            if entry.connection == ConnectionType::CannotConnect {
+                entry.connection = ConnectionType::NotConnected;
+            }
         }
     }
 

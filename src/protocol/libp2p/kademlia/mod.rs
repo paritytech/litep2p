@@ -2763,9 +2763,9 @@ mod tests {
         assert!(!in_routing_table(&mut kademlia, peers[20]));
     }
 
-    #[tokio::test]
-    async fn probed_peer_connected_only_in_manager_stays_disconnected() {
-        let (mut kademlia, mut manager, probed) = loop {
+    /// The manager is connected to a peer in the last k-bucket that Kademlia doesn't know about.
+    async fn make_kademlia_with_connected_peer() -> (Kademlia, TransportManager, PeerId) {
+        let (kademlia, mut manager, connected) = loop {
             let peer = PeerId::random();
             let mut transport = DummyTransport::new();
             transport.inject_event(crate::transport::TransportEvent::ConnectionEstablished {
@@ -2781,6 +2781,18 @@ mod tests {
                 break (kademlia, manager, peer);
             }
         };
+
+        assert!(std::matches!(
+            manager.next().await,
+            Some(crate::transport::TransportEvent::ConnectionEstablished { .. })
+        ));
+
+        (kademlia, manager, connected)
+    }
+
+    #[tokio::test]
+    async fn probed_peer_connected_only_in_manager_stays_disconnected() {
+        let (mut kademlia, _manager, probed) = make_kademlia_with_connected_peer().await;
         let address = Multiaddr::from_str("/ip4/1.1.1.1/tcp/30333").unwrap();
         let peers = peers_in_last_bucket(&kademlia, 21);
 
@@ -2788,12 +2800,6 @@ mod tests {
         for peer in &peers[..19] {
             kademlia.add_known_peer(*peer, vec![address.clone()], ConnectionType::NotConnected);
         }
-
-        // The manager still counts a connection whose close Kademlia has already processed.
-        assert!(std::matches!(
-            manager.next().await,
-            Some(crate::transport::TransportEvent::ConnectionEstablished { .. })
-        ));
 
         kademlia.add_known_peer(
             peers[19],
@@ -2811,5 +2817,30 @@ mod tests {
             connection(&mut kademlia, probed),
             ConnectionType::NotConnected
         );
+    }
+
+    #[tokio::test]
+    async fn connected_peer_failing_query_does_not_absorb_probes() {
+        let (mut kademlia, _manager, connected) = make_kademlia_with_connected_peer().await;
+        let address = Multiaddr::from_str("/ip4/1.1.1.1/tcp/30333").unwrap();
+        let peers = peers_in_last_bucket(&kademlia, 21);
+
+        kademlia.add_known_peer(connected, vec![address.clone()], ConnectionType::Connected);
+        for peer in &peers[..19] {
+            kademlia.add_known_peer(*peer, vec![address.clone()], ConnectionType::NotConnected);
+        }
+        kademlia.disconnect_peer(connected, Some(QueryId(0))).await;
+
+        kademlia.add_known_peer(
+            peers[19],
+            vec![address.clone()],
+            ConnectionType::NotConnected,
+        );
+        assert!(!in_routing_table(&mut kademlia, peers[19]));
+
+        kademlia.add_known_peer(peers[20], vec![address], ConnectionType::NotConnected);
+        assert!(in_routing_table(&mut kademlia, connected));
+        assert!(!in_routing_table(&mut kademlia, peers[0]));
+        assert!(in_routing_table(&mut kademlia, peers[20]));
     }
 }
