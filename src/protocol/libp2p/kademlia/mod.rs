@@ -332,7 +332,8 @@ impl Kademlia {
     /// Disconnect peer from `Kademlia`.
     ///
     /// Peer is disconnected either because it failed `query` or because the connection was closed.
-    /// A failed inbound request on an open connection is ignored.
+    /// While the connection is open only `query` fails; the peer's other pending actions resolve
+    /// on their own.
     ///
     /// The peer is kept in the routing table but its connection state is set as `NotConnected`
     /// once the connection is closed, or `CannotConnect` if it failed `query`, meaning it can be
@@ -341,12 +342,16 @@ impl Kademlia {
     async fn disconnect_peer(&mut self, peer: PeerId, query: Option<QueryId>) {
         tracing::trace!(target: LOG_TARGET, ?peer, ?query, "disconnect peer");
 
-        if query.is_none() && self.service.is_connected(&peer) {
-            return;
-        }
-
         if let Some(query) = query {
             self.engine.register_peer_failure(query, peer);
+
+            if let KBucketEntry::Occupied(entry) = self.routing_table.entry(Key::from(peer)) {
+                entry.connection = ConnectionType::CannotConnect;
+            }
+        }
+
+        if self.service.is_connected(&peer) {
+            return;
         }
 
         // Apart from the failing query, we need to fail all other pending queries for the peer
@@ -366,9 +371,7 @@ impl Kademlia {
         }
 
         if let KBucketEntry::Occupied(entry) = self.routing_table.entry(Key::from(peer)) {
-            if query.is_some() {
-                entry.connection = ConnectionType::CannotConnect;
-            } else if entry.connection == ConnectionType::Connected {
+            if entry.connection == ConnectionType::Connected {
                 entry.connection = ConnectionType::NotConnected;
             }
         }
@@ -2239,7 +2242,7 @@ mod tests {
         kademlia.on_substream_open_failure(substream, error).await;
 
         assert!(kademlia.pending_substreams.is_empty());
-        assert!(!kademlia.peers.contains_key(&peer));
+        assert!(kademlia.peers[&peer].pending_actions.is_empty());
         match kademlia.engine.next_action() {
             Some(QueryAction::QueryFailed { query: failed }) => assert_eq!(failed, query),
             action => panic!("unexpected action: {action:?}"),
@@ -2602,6 +2605,111 @@ mod tests {
         kademlia.disconnect_peer(peer, None).await;
         match kademlia.engine.next_action() {
             Some(QueryAction::QueryFailed { query }) => assert_eq!(query, QueryId(0)),
+            action => panic!("unexpected action: {action:?}"),
+        }
+        assert!(!kademlia.peers.contains_key(&peer));
+        assert!(kademlia.pending_substreams.is_empty());
+    }
+
+    #[tokio::test]
+    async fn query_failure_on_open_connection_keeps_other_pending_actions() {
+        let (mut kademlia, context, _manager) = make_kademlia();
+        let peer = PeerId::random();
+        let address = Multiaddr::from_str("/ip4/1.1.1.1/tcp/30333").unwrap();
+
+        let (connection_tx, mut connection_rx) = channel(64);
+        let connection_id = ConnectionId::from(0usize);
+        context
+            .transport_tx
+            .send(InnerTransportEvent::ConnectionEstablished {
+                peer,
+                connection: connection_id,
+                endpoint: Endpoint::dialer(address.clone(), connection_id),
+                sender: ConnectionHandle::new(connection_id, connection_tx),
+            })
+            .await
+            .unwrap();
+        let Some(TransportEvent::ConnectionEstablished { peer, endpoint }) =
+            kademlia.service.next().await
+        else {
+            panic!("expected `ConnectionEstablished`");
+        };
+        kademlia.on_connection_established(peer, endpoint);
+
+        let put_record = |query| QueryAction::PutRecordToFoundNodes {
+            query,
+            record: Record::new(RecordKey::from(vec![1, 2, 3]), vec![4, 5, 6]),
+            peers: vec![KademliaPeer::new(
+                peer,
+                vec![address.clone()],
+                ConnectionType::Connected,
+            )],
+            quorum: Quorum::All,
+        };
+
+        kademlia.on_query_action(put_record(QueryId(0))).await.unwrap();
+        kademlia.on_query_action(put_record(QueryId(1))).await.unwrap();
+        let Ok(ProtocolCommand::OpenSubstream {
+            substream_id: failed,
+            ..
+        }) = connection_rx.try_recv()
+        else {
+            panic!("expected `OpenSubstream`");
+        };
+        let Ok(ProtocolCommand::OpenSubstream { substream_id, .. }) = connection_rx.try_recv()
+        else {
+            panic!("expected `OpenSubstream`");
+        };
+
+        context
+            .transport_tx
+            .send(InnerTransportEvent::SubstreamOpenFailure {
+                substream: failed,
+                error: SubstreamError::NegotiationError(NegotiationError::MultistreamSelectError(
+                    MultistreamNegotiationError::Failed,
+                )),
+            })
+            .await
+            .unwrap();
+        let Some(TransportEvent::SubstreamOpenFailure { substream, error }) =
+            kademlia.service.next().await
+        else {
+            panic!("expected `SubstreamOpenFailure`");
+        };
+        kademlia.on_substream_open_failure(substream, error).await;
+        match kademlia.engine.next_action() {
+            Some(QueryAction::QueryFailed { query }) => assert_eq!(query, QueryId(0)),
+            action => panic!("unexpected action: {action:?}"),
+        }
+        if let Some(action) = kademlia.engine.next_action() {
+            panic!("unexpected action: {action:?}");
+        }
+        assert!(kademlia.peers[&peer].pending_actions.contains_key(&substream_id));
+        assert_eq!(
+            kademlia.pending_substreams,
+            HashMap::from([(substream_id, peer)])
+        );
+
+        context
+            .transport_tx
+            .send(InnerTransportEvent::ConnectionClosed {
+                peer,
+                connection: connection_id,
+            })
+            .await
+            .unwrap();
+        let Some(TransportEvent::SubstreamOpenFailure { substream, error }) =
+            kademlia.service.next().await
+        else {
+            panic!("expected `SubstreamOpenFailure`");
+        };
+        kademlia.on_substream_open_failure(substream, error).await;
+        let Some(TransportEvent::ConnectionClosed { peer }) = kademlia.service.next().await else {
+            panic!("expected `ConnectionClosed`");
+        };
+        kademlia.disconnect_peer(peer, None).await;
+        match kademlia.engine.next_action() {
+            Some(QueryAction::QueryFailed { query }) => assert_eq!(query, QueryId(1)),
             action => panic!("unexpected action: {action:?}"),
         }
         assert!(!kademlia.peers.contains_key(&peer));
