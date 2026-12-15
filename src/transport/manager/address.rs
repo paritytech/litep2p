@@ -47,10 +47,15 @@ pub mod scores {
     /// when all addresses are untested (private addresses start at 0).
     pub const PUBLIC_ADDRESS_BONUS: i32 = 1i32;
 
-    /// Initial score for addresses that no installed transport can dial.
+    /// Initial score for referred addresses that no installed transport can dial.
     ///
     /// Untested dialable addresses, even private ones, rank above and evict them.
     pub const UNDIALABLE_ADDRESS: i32 = -1i32 - PUBLIC_ADDRESS_BONUS;
+
+    /// Initial score for addresses given by the user, e.g. reported by the peer itself.
+    ///
+    /// They evict and rank above the untested addresses that other peers referred.
+    pub const PREFERRED_ADDRESS: i32 = 1i32 + PUBLIC_ADDRESS_BONUS;
 }
 
 #[allow(clippy::derived_hash_with_manual_eq)]
@@ -231,21 +236,13 @@ impl AddressStore {
     ///
     /// If the address is not in the store, it will be inserted with a bonus for public addresses.
     /// Otherwise, the score will be updated only for connection events, not for re-adding
-    /// the same address which should not overwrite connection history.
+    /// the same address which should not overwrite connection history. Re-adding a preferred
+    /// address raises the score of an untested or failed one.
     pub fn insert(&mut self, record: AddressRecord) {
-        if let Entry::Occupied(mut occupied) = self.addresses.entry(record.address.clone()) {
-            // Re-adding an address via rediscovery should not wipe out connection
-            // success/failure history or the public bonus.
-            if record.score != 0 && record.score != scores::UNDIALABLE_ADDRESS {
-                occupied.get_mut().update_score(record.score);
-            }
-            return;
-        }
         let score = record.score;
 
         // Reward public addresses with a bonus.
-        let is_public = is_global_multiaddr(&record.address);
-        let record = if is_public {
+        let record = if is_global_multiaddr(&record.address) {
             AddressRecord {
                 score: record.score.saturating_add(scores::PUBLIC_ADDRESS_BONUS),
                 ..record
@@ -253,6 +250,21 @@ impl AddressStore {
         } else {
             record
         };
+
+        if let Entry::Occupied(mut occupied) = self.addresses.entry(record.address.clone()) {
+            // Re-adding an address via rediscovery should not wipe out connection
+            // success/failure history or the public bonus.
+            let existing = occupied.get_mut();
+            match score {
+                0 | scores::UNDIALABLE_ADDRESS => {}
+                scores::PREFERRED_ADDRESS =>
+                    if (scores::CONNECTION_FAILURE..record.score).contains(&existing.score) {
+                        existing.update_score(record.score);
+                    },
+                score => existing.update_score(score),
+            }
+            return;
+        }
 
         // The eviction algorithm favours addresses with higher scores.
         //
@@ -622,6 +634,82 @@ mod tests {
             scores::UNDIALABLE_ADDRESS + scores::PUBLIC_ADDRESS_BONUS
         );
         assert_eq!(store.addresses(2), vec![public, private]);
+    }
+
+    #[test]
+    fn preferred_address_raises_untested_and_failed_scores() {
+        let mut store = AddressStore::new();
+        let peer = PeerId::random();
+        let address = |octet| -> Multiaddr {
+            format!("/ip4/1.1.1.{octet}/tcp/30333/p2p/{peer}").parse().unwrap()
+        };
+        let (untested, connected, failed, banned) =
+            (address(1), address(2), address(3), address(5));
+        let undialable: Multiaddr =
+            format!("/ip4/1.1.1.4/udp/30333/webrtc-direct/p2p/{peer}").parse().unwrap();
+        store.insert(AddressRecord::new(
+            &peer,
+            undialable.clone(),
+            scores::UNDIALABLE_ADDRESS,
+        ));
+
+        for address in [&untested, &connected, &failed, &banned] {
+            store.insert(AddressRecord::new(&peer, address.clone(), 0));
+        }
+        store.insert(AddressRecord::new(
+            &peer,
+            connected.clone(),
+            scores::CONNECTION_ESTABLISHED,
+        ));
+        store.insert(AddressRecord::new(
+            &peer,
+            failed.clone(),
+            scores::CONNECTION_FAILURE,
+        ));
+        store.insert(AddressRecord::new(
+            &peer,
+            banned.clone(),
+            scores::ADDRESS_FAILURE,
+        ));
+        for address in [&untested, &undialable, &connected, &failed, &banned] {
+            store.insert(AddressRecord::new(
+                &peer,
+                address.clone(),
+                scores::PREFERRED_ADDRESS,
+            ));
+        }
+
+        for address in [&untested, &undialable, &failed] {
+            assert_eq!(
+                store.addresses[address].score,
+                scores::PREFERRED_ADDRESS + scores::PUBLIC_ADDRESS_BONUS
+            );
+        }
+        assert_eq!(
+            store.addresses[&connected].score,
+            scores::CONNECTION_ESTABLISHED
+        );
+        assert_eq!(store.addresses[&banned].score, scores::ADDRESS_FAILURE);
+    }
+
+    #[test]
+    fn preferred_address_evicts_untested_ones() {
+        let mut store = AddressStore::new();
+        let peer = PeerId::random();
+        for port in 0..MAX_ADDRESSES as u16 {
+            let address = format!("/ip4/9.9.9.9/tcp/{port}").parse().unwrap();
+            store.insert(AddressRecord::new(&peer, address, 0));
+        }
+
+        let address: Multiaddr = format!("/ip4/1.1.1.1/tcp/30333/p2p/{peer}").parse().unwrap();
+        store.insert(AddressRecord::new(
+            &peer,
+            address.clone(),
+            scores::PREFERRED_ADDRESS,
+        ));
+
+        assert_eq!(store.addresses.len(), MAX_ADDRESSES);
+        assert_eq!(store.addresses(1), vec![address]);
     }
 
     #[test]
