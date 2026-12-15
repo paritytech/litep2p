@@ -30,7 +30,7 @@ use crate::{
             query::{QueryAction, QueryEngine},
             routing_table::RoutingTable,
             store::{MemoryStore, MemoryStoreAction},
-            types::{ConnectionType, KademliaPeer, Key},
+            types::{ConnectionType, KademliaPeer, Key, MAX_ADDRESSES},
         },
         Direction, TransportEvent, TransportService,
     },
@@ -229,6 +229,20 @@ impl Kademlia {
         let query_id = self.next_query_id.fetch_add(1, Ordering::Relaxed);
 
         QueryId(query_id)
+    }
+
+    /// Get the closest routing table peers to `target` that have known addresses.
+    fn closest<K: Clone>(&self, target: &Key<K>) -> Vec<KademliaPeer> {
+        self.routing_table
+            .closest(target)
+            .filter_map(|entry| {
+                let addresses = self.service.addresses(&entry.peer, MAX_ADDRESSES);
+
+                (!addresses.is_empty())
+                    .then(|| KademliaPeer::new(entry.peer, addresses, entry.connection))
+            })
+            .take(self.replication_factor)
+            .collect()
     }
 
     /// Connection established to remote peer.
@@ -534,8 +548,7 @@ impl Kademlia {
 
                         let response = KademliaMessage::find_node_response(
                             &target,
-                            self.routing_table
-                                .closest(&Key::new(target.as_ref()), self.replication_factor),
+                            self.closest(&Key::new(target.as_ref())),
                             self.max_message_size,
                         );
                         self.send_response(peer, response, substream);
@@ -621,9 +634,7 @@ impl Kademlia {
                         );
 
                         let value = self.store.get(&key).cloned();
-                        let closest_peers = self
-                            .routing_table
-                            .closest(&Key::new(key.as_ref()), self.replication_factor);
+                        let closest_peers = self.closest(&Key::new(key.as_ref()));
 
                         let response = KademliaMessage::get_value_response(
                             key,
@@ -754,9 +765,7 @@ impl Kademlia {
                             p.addresses = self.service.public_addresses().get_addresses();
                         }
 
-                        let closer_peers = self
-                            .routing_table
-                            .closest(&Key::new(key.as_ref()), self.replication_factor);
+                        let closer_peers = self.closest(&Key::new(key.as_ref()));
 
                         let response = KademliaMessage::get_providers_response(
                             providers,
@@ -1231,8 +1240,7 @@ impl Kademlia {
                             self.engine.start_find_node(
                                 query_id,
                                 peer,
-                                self.routing_table
-                                    .closest(&Key::from(peer), self.replication_factor)
+                                self.closest(&Key::from(peer))
                                     .into()
                             );
                         }
@@ -1260,7 +1268,7 @@ impl Kademlia {
                             self.engine.start_put_record(
                                 query_id,
                                 record,
-                                self.routing_table.closest(&key, self.replication_factor).into(),
+                                self.closest(&key).into(),
                                 quorum,
                             );
                         }
@@ -1331,8 +1339,7 @@ impl Kademlia {
                                     query_id,
                                     key.clone(),
                                     provider,
-                                    self.routing_table
-                                        .closest(&Key::new(key), self.replication_factor)
+                                    self.closest(&Key::new(key))
                                         .into(),
                                     quorum,
                                 );
@@ -1389,8 +1396,7 @@ impl Kademlia {
                                     self.engine.start_get_record(
                                         query_id,
                                         key.clone(),
-                                        self.routing_table
-                                            .closest(&Key::new(key), self.replication_factor)
+                                        self.closest(&Key::new(key))
                                             .into(),
                                         quorum,
                                         local_record,
@@ -1407,8 +1413,7 @@ impl Kademlia {
                             self.engine.start_get_providers(
                                 query_id,
                                 key.clone(),
-                                self.routing_table
-                                    .closest(&Key::new(key), self.replication_factor)
+                                self.closest(&Key::new(key))
                                     .into(),
                                 known_providers,
                             );
@@ -1468,8 +1473,7 @@ impl Kademlia {
                             query_id,
                             provided_key.clone(),
                             provider,
-                            self.routing_table
-                                .closest(&Key::new(provided_key), self.replication_factor)
+                            self.closest(&Key::new(provided_key))
                                 .into(),
                             quorum,
                         );
@@ -2506,6 +2510,31 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn closest_peers_have_the_addresses_of_the_manager() {
+        let (mut kademlia, _context, _manager) = make_kademlia();
+        let known = PeerId::random();
+        let unknown = PeerId::random();
+        let address = Multiaddr::from_str("/ip4/1.1.1.1/tcp/30333").unwrap();
+
+        for peer in [known, unknown] {
+            kademlia.routing_table.add_known_peer(
+                peer,
+                vec![address.clone()],
+                ConnectionType::NotConnected,
+            );
+        }
+        kademlia.service.add_known_address(&known, std::iter::once(address.clone()));
+
+        let closest = kademlia.closest(&Key::from(PeerId::random()));
+        assert_eq!(closest.len(), 1);
+        assert_eq!(closest[0].peer, known);
+        assert_eq!(
+            closest[0].addresses(),
+            vec![address.with(Protocol::P2p(known.into()))]
+        );
+    }
+
+    #[tokio::test]
     async fn referred_addresses_dont_overflow_find_node_response() {
         let (mut kademlia, _context, _manager) = make_kademlia();
 
@@ -2519,6 +2548,7 @@ mod tests {
         let real = Multiaddr::from_str("/ip4/1.1.1.1/tcp/30333").unwrap();
 
         for addresses in [[vec![real.clone()], fat(0..32)].concat(), fat(32..64)] {
+            kademlia.service.add_known_address(&honest, addresses.clone().into_iter());
             kademlia.insert_proven_server(&KademliaPeer::new(
                 honest,
                 addresses,
@@ -2526,8 +2556,10 @@ mod tests {
             ));
         }
         for _ in 0..19 {
+            let peer = PeerId::random();
+            kademlia.service.add_known_address(&peer, std::iter::once(real.clone()));
             kademlia.routing_table.add_known_peer(
-                PeerId::random(),
+                peer,
                 vec![real.clone()],
                 ConnectionType::NotConnected,
             );

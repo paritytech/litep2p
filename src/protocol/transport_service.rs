@@ -596,6 +596,11 @@ impl TransportService {
         self.transport_handle.add_known_address(peer, addresses.into_iter());
     }
 
+    /// Get the `limit` best known addresses of `peer`.
+    pub(crate) fn addresses(&self, peer: &PeerId, limit: usize) -> Vec<Multiaddr> {
+        self.transport_handle.addresses(peer, limit)
+    }
+
     /// Open substream to `peer`.
     ///
     /// Call fails if there is no connection open to `peer` or the channel towards

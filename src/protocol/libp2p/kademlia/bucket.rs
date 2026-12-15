@@ -105,7 +105,7 @@ impl KBucket {
     pub fn closest_iter<K: Clone>(&self, target: &Key<K>) -> impl Iterator<Item = &KademliaPeer> {
         let mut nodes: Vec<_> = self.nodes.iter().collect();
         nodes.sort_by_key(|a| target.distance(&a.key));
-        nodes.into_iter().filter(|peer| !peer.address_store.is_empty())
+        nodes.into_iter()
     }
 }
 
@@ -138,54 +138,5 @@ mod tests {
 
             prev = Some(target.distance(&node.key));
         }
-    }
-
-    #[test]
-    fn ignore_peers_with_no_addresses() {
-        let mut bucket = KBucket::new();
-
-        // add peers with no addresses to the bucket
-        let _ = (0..10)
-            .map(|_| {
-                let peer = PeerId::random();
-                bucket.nodes.push(KademliaPeer::new(
-                    peer,
-                    vec![],
-                    ConnectionType::NotConnected,
-                ));
-
-                peer
-            })
-            .collect::<Vec<_>>();
-
-        // add three peers with an address
-        let _ = (0..3)
-            .map(|_| {
-                let peer = PeerId::random();
-                bucket.nodes.push(KademliaPeer::new(
-                    peer,
-                    vec!["/ip6/::/tcp/0".parse().unwrap()],
-                    ConnectionType::Connected,
-                ));
-
-                peer
-            })
-            .collect::<Vec<_>>();
-
-        let target = Key::from(PeerId::random());
-        let iter = bucket.closest_iter(&target);
-        let mut prev = None;
-        let mut num_peers = 0usize;
-
-        for node in iter {
-            if let Some(distance) = prev {
-                assert!(distance < target.distance(&node.key));
-            }
-
-            num_peers += 1;
-            prev = Some(target.distance(&node.key));
-        }
-
-        assert_eq!(num_peers, 3usize);
     }
 }

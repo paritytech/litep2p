@@ -303,6 +303,14 @@ impl TransportManagerHandle {
         num_added
     }
 
+    /// Get the `limit` best known addresses of `peer`.
+    pub(crate) fn addresses(&self, peer: &PeerId, limit: usize) -> Vec<Multiaddr> {
+        self.peers
+            .read()
+            .get(peer)
+            .map_or_else(Vec::new, |context| context.addresses.addresses(limit))
+    }
+
     /// Dial peer using `PeerId`.
     ///
     /// Returns an error if the peer is unknown or the peer is already connected.

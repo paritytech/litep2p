@@ -229,13 +229,13 @@ impl RoutingTable {
         }
     }
 
-    /// Get `limit` closest peers to `target` from the k-buckets.
-    pub fn closest<K: Clone>(&mut self, target: &Key<K>, limit: usize) -> Vec<KademliaPeer> {
+    /// Get the peers of the k-buckets in increasing distance to `target`.
+    pub fn closest<'a, K: Clone>(
+        &'a self,
+        target: &'a Key<K>,
+    ) -> impl Iterator<Item = &'a KademliaPeer> + 'a {
         ClosestBucketsIter::new(self.local_key.distance(&target))
-            .flat_map(|index| self.buckets[index.get()].closest_iter(target))
-            .take(limit)
-            .cloned()
-            .collect()
+            .flat_map(move |index| self.buckets[index.get()].closest_iter(target))
     }
 }
 
@@ -344,10 +344,11 @@ mod tests {
         }
 
         let target = Key::from(PeerId::random());
-        let closest = table.closest(&target, 60usize);
+        let closest: Vec<_> = table.closest(&target).collect();
+        assert!(!closest.is_empty());
         let mut prev = None;
 
-        for peer in &closest {
+        for peer in closest {
             if let Some(value) = prev {
                 assert!(value < target.distance(&peer.key));
             }
