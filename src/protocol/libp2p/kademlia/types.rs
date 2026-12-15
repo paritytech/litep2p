@@ -284,13 +284,6 @@ impl KademliaPeer {
         }
     }
 
-    /// Add the following addresses to the kademlia peer if there's enough space.
-    pub fn push_addresses(&mut self, addresses: impl IntoIterator<Item = Multiaddr>) {
-        for address in addresses {
-            self.address_store.insert(AddressRecord::from_raw_multiaddr(address));
-        }
-    }
-
     /// Returns the best addresses of the peer, bounded in number and in total size.
     pub fn addresses(&self) -> Vec<Multiaddr> {
         let mut addresses = self.address_store.addresses(MAX_ADDRESSES);
