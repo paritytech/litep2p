@@ -213,7 +213,8 @@ pub enum KademliaEvent {
     /// this event unless some upper-level protocols has user for this information.
     ///
     /// If the mode was set to `Manual`, user should call [`KademliaHandle::add_known_peer()`]
-    /// in order to add the peers to routing table.
+    /// in order to add the peers to routing table, giving only addresses the peer reported
+    /// itself or that are otherwise trusted.
     RoutingTableUpdate {
         /// Peers proven to operate in server mode.
         peers: Vec<PeerId>,
@@ -337,6 +338,9 @@ impl KademliaHandle {
     }
 
     /// Add known peer.
+    ///
+    /// The addresses rank above addresses learned from other peers and are kept even if no
+    /// installed transport can dial them. The peer is added only if one of them is accepted.
     pub async fn add_known_peer(&self, peer: PeerId, addresses: Vec<Multiaddr>) {
         let _ = self.cmd_tx.send(KademliaCommand::AddKnownPeer { peer, addresses }).await;
     }

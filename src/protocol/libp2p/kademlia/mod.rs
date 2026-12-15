@@ -217,8 +217,9 @@ impl Kademlia {
         for (peer, addresses) in config.known_peers {
             tracing::trace!(target: LOG_TARGET, ?peer, ?addresses, "add bootstrap peer");
 
-            kademlia.service.add_known_address(&peer, addresses.into_iter());
-            kademlia.add_known_peer(peer);
+            if kademlia.service.add_preferred_address(&peer, addresses.into_iter()) > 0 {
+                kademlia.add_known_peer(peer);
+            }
         }
 
         kademlia
@@ -1455,8 +1456,8 @@ impl Kademlia {
 
                             // The addresses already known to the manager may come from third
                             // parties, so they alone don't admit the peer.
-                            if !addresses.is_empty() {
-                                self.service.add_known_address(&peer, addresses.into_iter());
+                            if self.service.add_preferred_address(&peer, addresses.into_iter()) > 0
+                            {
                                 self.add_known_peer(peer);
                             }
                         }
@@ -1683,14 +1684,22 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn add_known_peer_command_without_addresses_ignored() {
+    async fn add_known_peer_command_without_accepted_addresses_ignored() {
         let (mut kademlia, context, _manager) = make_kademlia();
         let referred = PeerId::random();
+        let misreported = PeerId::random();
         let reported = PeerId::random();
         let address = Multiaddr::from_str("/ip4/1.1.1.1/tcp/30333").unwrap();
+        let foreign = address.clone().with(Protocol::P2p(PeerId::random().into()));
 
-        kademlia.service.add_known_address(&referred, std::iter::once(address.clone()));
-        for (peer, addresses) in [(referred, vec![]), (reported, vec![address])] {
+        for peer in [referred, misreported] {
+            kademlia.service.add_known_address(&peer, std::iter::once(address.clone()));
+        }
+        for (peer, addresses) in [
+            (referred, vec![]),
+            (misreported, vec![foreign]),
+            (reported, vec![address]),
+        ] {
             context
                 ._cmd_tx
                 .send(KademliaCommand::AddKnownPeer { peer, addresses })
@@ -1700,7 +1709,41 @@ mod tests {
         assert!(futures::poll!(std::pin::pin!(kademlia.event_loop())).is_pending());
 
         assert!(kademlia.routing_table.get_mut(&Key::from(referred)).is_none());
+        assert!(kademlia.routing_table.get_mut(&Key::from(misreported)).is_none());
         assert!(kademlia.routing_table.get_mut(&Key::from(reported)).is_some());
+    }
+
+    #[tokio::test]
+    async fn referred_addresses_dont_crowd_out_known_ones() {
+        let (mut kademlia, context, _manager) = make_kademlia();
+        let honest = PeerId::random();
+        let junk = |ports: std::ops::Range<u16>| {
+            ports
+                .map(|port| Multiaddr::from_str(&format!("/ip4/9.9.9.9/tcp/{port}")).unwrap())
+                .collect::<Vec<_>>()
+        };
+        let real = Multiaddr::from_str("/ip4/1.1.1.1/tcp/30333").unwrap();
+
+        kademlia.register_discovered_peers(&[
+            KademliaPeer::new(honest, junk(0..32), ConnectionType::NotConnected),
+            KademliaPeer::new(honest, junk(32..64), ConnectionType::NotConnected),
+        ]);
+        context
+            ._cmd_tx
+            .send(KademliaCommand::AddKnownPeer {
+                peer: honest,
+                addresses: vec![real.clone()],
+            })
+            .await
+            .unwrap();
+        assert!(futures::poll!(std::pin::pin!(kademlia.event_loop())).is_pending());
+
+        let closest = kademlia.closest_for_remote(&Key::from(honest));
+        assert_eq!(closest[0].peer, honest);
+        assert_eq!(
+            closest[0].addresses()[0],
+            real.with(Protocol::P2p(honest.into()))
+        );
     }
 
     #[tokio::test]

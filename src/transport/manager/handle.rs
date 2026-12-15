@@ -242,6 +242,36 @@ impl TransportManagerHandle {
         peer: &PeerId,
         addresses: impl Iterator<Item = Multiaddr>,
     ) -> usize {
+        self.insert_addresses(peer, addresses, 0)
+            .iter()
+            .filter(|address| self.supported_transport(address))
+            .count()
+    }
+
+    /// Add addresses of `peer` that rank above the ones learned from other peers.
+    ///
+    /// Returns the number of them kept in the address store.
+    pub(crate) fn add_preferred_address(
+        &mut self,
+        peer: &PeerId,
+        addresses: impl Iterator<Item = Multiaddr>,
+    ) -> usize {
+        let addresses = self.insert_addresses(peer, addresses, scores::PREFERRED_ADDRESS);
+
+        self.peers.read().get(peer).map_or(0, |context| {
+            addresses
+                .iter()
+                .filter(|address| context.addresses.addresses.contains_key(*address))
+                .count()
+        })
+    }
+
+    fn insert_addresses(
+        &mut self,
+        peer: &PeerId,
+        addresses: impl Iterator<Item = Multiaddr>,
+        score: i32,
+    ) -> HashSet<Multiaddr> {
         let mut peer_addresses = HashSet::new();
 
         for address in addresses {
@@ -271,11 +301,6 @@ impl TransportManagerHandle {
             }
         }
 
-        let num_added = peer_addresses
-            .iter()
-            .filter(|address| self.supported_transport(address))
-            .count();
-
         tracing::trace!(
             target: LOG_TARGET,
             ?peer,
@@ -284,20 +309,21 @@ impl TransportManagerHandle {
         );
 
         let records: Vec<_> = peer_addresses
-            .into_iter()
+            .iter()
             .map(|address| {
-                let score = if self.supported_transport(&address) {
-                    0
-                } else {
-                    scores::UNDIALABLE_ADDRESS
-                };
-                AddressRecord::new(peer, address, score)
+                let score =
+                    if score == scores::PREFERRED_ADDRESS || self.supported_transport(address) {
+                        score
+                    } else {
+                        scores::UNDIALABLE_ADDRESS
+                    };
+                AddressRecord::new(peer, address.clone(), score)
             })
             .collect();
 
         self.peers.write().entry(*peer).or_default().addresses.extend(records);
 
-        num_added
+        peer_addresses
     }
 
     /// Get the `limit` best known addresses of `peer`.
@@ -839,6 +865,62 @@ mod tests {
         handle.add_known_address(&peer, webrtc(63..64));
         assert!(handle.addresses(&peer, usize::MAX).contains(&tcp));
         assert_eq!(handle.dial(&peer), Ok(()));
+    }
+
+    #[test]
+    fn preferred_undialable_address_not_crowded_out_by_referred_ones() {
+        let (mut handle, _rx) = make_transport_manager_handle();
+        handle.supported_transport.insert(SupportedTransport::Tcp);
+
+        let peer = PeerId::random();
+        let referred = |ports: std::ops::Range<u16>| {
+            ports.map(|port| format!("/ip4/9.9.9.9/tcp/{port}").parse().unwrap())
+        };
+        handle.add_known_address(&peer, referred(0..64));
+
+        let webrtc: Multiaddr =
+            format!("/ip4/1.1.1.1/udp/30333/webrtc-direct/p2p/{peer}").parse().unwrap();
+        assert_eq!(
+            handle.add_preferred_address(&peer, std::iter::once(webrtc.clone())),
+            1
+        );
+
+        handle.add_known_address(&peer, referred(64..128));
+        assert_eq!(handle.addresses(&peer, 1), vec![webrtc]);
+    }
+
+    #[test]
+    fn re_reported_failed_address_not_crowded_out_by_referred_ones() {
+        let (mut handle, _rx) = make_transport_manager_handle();
+        handle.supported_transport.insert(SupportedTransport::Tcp);
+
+        let peer = PeerId::random();
+        let reported: Multiaddr = format!("/ip4/1.1.1.1/tcp/30333/p2p/{peer}").parse().unwrap();
+        handle.add_preferred_address(&peer, std::iter::once(reported.clone()));
+        let failure = AddressRecord::new(&peer, reported.clone(), scores::CONNECTION_FAILURE);
+        handle.peers.write().get_mut(&peer).unwrap().addresses.insert(failure);
+        handle.add_preferred_address(&peer, std::iter::once(reported.clone()));
+
+        let referred = (0..64).map(|port| format!("/ip4/9.9.9.9/tcp/{port}").parse().unwrap());
+        handle.add_known_address(&peer, referred);
+        assert_eq!(handle.addresses(&peer, 1), vec![reported]);
+    }
+
+    #[test]
+    fn peer_with_only_preferred_undialable_addresses_not_dialed() {
+        let (mut handle, _rx) = make_transport_manager_handle();
+        handle.supported_transport.insert(SupportedTransport::Tcp);
+
+        let peer = PeerId::random();
+        let webrtc = format!("/ip4/1.1.1.1/udp/30333/webrtc-direct/p2p/{peer}").parse().unwrap();
+        assert_eq!(
+            handle.add_preferred_address(&peer, std::iter::once(webrtc)),
+            1
+        );
+        assert_eq!(
+            handle.dial(&peer),
+            Err(ImmediateDialError::NoAddressAvailable)
+        );
     }
 
     #[tokio::test]

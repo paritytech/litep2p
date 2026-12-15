@@ -596,6 +596,17 @@ impl TransportService {
         self.transport_handle.add_known_address(peer, addresses.into_iter());
     }
 
+    /// Add addresses of `peer` that rank above the ones learned from other peers.
+    ///
+    /// Returns the number of them kept in the address store.
+    pub(crate) fn add_preferred_address(
+        &mut self,
+        peer: &PeerId,
+        addresses: impl Iterator<Item = Multiaddr>,
+    ) -> usize {
+        self.transport_handle.add_preferred_address(peer, addresses)
+    }
+
     /// Get the `limit` best known addresses of `peer`.
     pub(crate) fn addresses(&self, peer: &PeerId, limit: usize) -> Vec<Multiaddr> {
         self.transport_handle.addresses(peer, limit)
