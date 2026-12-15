@@ -239,7 +239,7 @@ impl Kademlia {
 
     /// Get the closest routing table peers to `target` that have addresses we may share.
     fn closest_for_remote<K: Clone>(&self, target: &Key<K>) -> Vec<KademliaPeer> {
-        let global_only = self.remote_address_mode == RemoteAddressMode::GlobalOnly;
+        let global_only = self.remote_address_mode != RemoteAddressMode::All;
 
         self.closest_with(target, |address| {
             !global_only || is_global_multiaddr(address)
@@ -2564,8 +2564,16 @@ mod tests {
 
     #[tokio::test]
     async fn only_global_addresses_served_in_global_only_mode() {
-        let (mut kademlia, _context, _manager) =
-            make_kademlia_with(KademliaMode::Server, RemoteAddressMode::GlobalOnly);
+        only_global_addresses_served(RemoteAddressMode::GlobalOnly).await;
+    }
+
+    #[tokio::test]
+    async fn only_global_addresses_served_in_serve_global_only_mode() {
+        only_global_addresses_served(RemoteAddressMode::ServeGlobalOnly).await;
+    }
+
+    async fn only_global_addresses_served(mode: RemoteAddressMode) {
+        let (mut kademlia, _context, _manager) = make_kademlia_with(KademliaMode::Server, mode);
         let public = Multiaddr::from_str("/ip4/1.1.1.1/tcp/30333").unwrap();
         let private = Multiaddr::from_str("/ip4/10.0.0.1/tcp/30333").unwrap();
 

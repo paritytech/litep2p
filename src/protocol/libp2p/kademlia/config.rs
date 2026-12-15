@@ -308,9 +308,9 @@ impl ConfigBuilder {
         self
     }
 
-    /// Set whether non-global addresses received from remote peers are accepted.
+    /// Set which addresses are accepted from and served to remote peers.
     ///
-    /// If unspecified, all addresses are accepted ([`RemoteAddressMode::All`]).
+    /// If unspecified, all addresses are accepted and served ([`RemoteAddressMode::All`]).
     pub fn with_remote_address_mode(mut self, mode: RemoteAddressMode) -> Self {
         self.remote_address_mode = mode;
         self

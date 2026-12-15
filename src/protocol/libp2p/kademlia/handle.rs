@@ -76,11 +76,15 @@ pub enum IncomingRecordValidationMode {
     Automatic,
 }
 
-/// Which addresses received from remote peers are accepted.
+/// Which addresses are accepted from and served to remote peers.
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub enum RemoteAddressMode {
-    /// Accept all addresses.
+    /// Accept all addresses and serve all addresses of a peer known to the transport manager,
+    /// including those added by other protocols or [`crate::Litep2p::add_known_address()`].
     All,
+
+    /// Accept all addresses, but serve only global addresses to remote peers.
+    ServeGlobalOnly,
 
     /// Drop non-global IP addresses of peers and providers received from remote peers. Closer
     /// peers left without addresses are not used as query candidates. DNS addresses are kept.
