@@ -349,7 +349,7 @@ mod tests {
         KademliaPeer {
             peer,
             key: Key::from(peer),
-            address_store: Default::default(),
+            addresses: Vec::new(),
             connection: ConnectionType::Connected,
         }
     }

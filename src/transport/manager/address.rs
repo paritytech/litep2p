@@ -99,15 +99,6 @@ impl AddressRecord {
     /// This method does not check if the address contains `PeerId`.
     ///
     /// Please consider using [`Self::from_multiaddr`] from the transport manager code.
-    pub fn from_raw_multiaddr(address: Multiaddr) -> AddressRecord {
-        Self::from_raw_multiaddr_with_score(address, 0)
-    }
-
-    /// Create `AddressRecord` from `Multiaddr`.
-    ///
-    /// This method does not check if the address contains `PeerId`.
-    ///
-    /// Please consider using [`Self::from_multiaddr`] from the transport manager code.
     pub fn from_raw_multiaddr_with_score(address: Multiaddr, score: i32) -> AddressRecord {
         Self { address, score }
     }
@@ -236,11 +227,6 @@ impl AddressStore {
         }
     }
 
-    /// Check if [`AddressStore`] is empty.
-    pub fn is_empty(&self) -> bool {
-        self.addresses.is_empty()
-    }
-
     /// Insert the address record into [`AddressStore`] with the provided score.
     ///
     /// If the address is not in the store, it will be inserted with a bonus for public addresses.
@@ -294,11 +280,6 @@ impl AddressStore {
 
         // Insert the record.
         self.addresses.insert(record.address.clone(), record);
-    }
-
-    /// Retain only the addresses matching `predicate`.
-    pub fn retain(&mut self, mut predicate: impl FnMut(&Multiaddr) -> bool) {
-        self.addresses.retain(|address, _| predicate(address));
     }
 
     /// Return the available addresses sorted by score.
@@ -407,7 +388,7 @@ mod tests {
 
         let taken = store.addresses(known_addresses - 2);
         assert_eq!(known_addresses - 2, taken.len());
-        assert!(!store.is_empty());
+        assert!(!store.addresses.is_empty());
 
         let mut prev: Option<AddressRecord> = None;
         for address in taken {
@@ -468,7 +449,7 @@ mod tests {
             })
             .collect::<Vec<_>>();
 
-        assert!(store.is_empty());
+        assert!(store.addresses.is_empty());
         let cloned = records
             .iter()
             .cloned()
@@ -503,7 +484,7 @@ mod tests {
             })
             .collect::<Vec<_>>();
 
-        assert!(store.is_empty());
+        assert!(store.addresses.is_empty());
         let cloned = records.iter().cloned().collect::<HashMap<_, _>>();
         store.extend(records.iter().map(|(_, record)| record));
 

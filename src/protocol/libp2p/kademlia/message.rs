@@ -363,7 +363,7 @@ impl KademliaMessage {
         fn retain_closer_peers(peers: &mut Vec<KademliaPeer>) {
             peers.retain_mut(|peer| {
                 peer.retain_global_addresses();
-                !peer.address_store.is_empty()
+                !peer.addresses.is_empty()
             });
         }
 
