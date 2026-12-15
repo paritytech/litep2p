@@ -35,6 +35,7 @@ use crate::{
         Direction, TransportEvent, TransportService,
     },
     substream::Substream,
+    transport::manager::address::is_global_multiaddr,
     types::SubstreamId,
     PeerId,
 };
@@ -233,10 +234,33 @@ impl Kademlia {
 
     /// Get the closest routing table peers to `target` that have known addresses.
     fn closest<K: Clone>(&self, target: &Key<K>) -> Vec<KademliaPeer> {
+        self.closest_with(target, |_| true)
+    }
+
+    /// Get the closest routing table peers to `target` that have addresses we may share.
+    fn closest_for_remote<K: Clone>(&self, target: &Key<K>) -> Vec<KademliaPeer> {
+        let global_only = self.remote_address_mode == RemoteAddressMode::GlobalOnly;
+
+        self.closest_with(target, |address| {
+            !global_only || is_global_multiaddr(address)
+        })
+    }
+
+    fn closest_with<K: Clone>(
+        &self,
+        target: &Key<K>,
+        filter: impl Fn(&Multiaddr) -> bool,
+    ) -> Vec<KademliaPeer> {
         self.routing_table
             .closest(target)
             .filter_map(|entry| {
-                let addresses = self.service.addresses(&entry.peer, MAX_ADDRESSES);
+                let addresses: Vec<_> = self
+                    .service
+                    .addresses(&entry.peer, usize::MAX)
+                    .into_iter()
+                    .filter(&filter)
+                    .take(MAX_ADDRESSES)
+                    .collect();
 
                 (!addresses.is_empty())
                     .then(|| KademliaPeer::new(entry.peer, addresses, entry.connection))
@@ -555,7 +579,7 @@ impl Kademlia {
 
                         let response = KademliaMessage::find_node_response(
                             &target,
-                            self.closest(&Key::new(target.as_ref())),
+                            self.closest_for_remote(&Key::new(target.as_ref())),
                             self.max_message_size,
                         );
                         self.send_response(peer, response, substream);
@@ -641,7 +665,7 @@ impl Kademlia {
                         );
 
                         let value = self.store.get(&key).cloned();
-                        let closest_peers = self.closest(&Key::new(key.as_ref()));
+                        let closest_peers = self.closest_for_remote(&Key::new(key.as_ref()));
 
                         let response = KademliaMessage::get_value_response(
                             key,
@@ -772,7 +796,7 @@ impl Kademlia {
                             p.addresses = self.service.public_addresses().get_addresses();
                         }
 
-                        let closer_peers = self.closest(&Key::new(key.as_ref()));
+                        let closer_peers = self.closest_for_remote(&Key::new(key.as_ref()));
 
                         let response = KademliaMessage::get_providers_response(
                             providers,
@@ -2495,6 +2519,61 @@ mod tests {
             closest[0].addresses(),
             vec![address.with(Protocol::P2p(known.into()))]
         );
+    }
+
+    #[tokio::test]
+    async fn only_global_addresses_served_in_global_only_mode() {
+        let (mut kademlia, _context, _manager) =
+            make_kademlia_with(KademliaMode::Server, RemoteAddressMode::GlobalOnly);
+        let public = Multiaddr::from_str("/ip4/1.1.1.1/tcp/30333").unwrap();
+        let private = Multiaddr::from_str("/ip4/10.0.0.1/tcp/30333").unwrap();
+
+        let mixed = PeerId::random();
+        kademlia
+            .service
+            .add_known_address(&mixed, [private.clone(), public.clone()].into_iter());
+        kademlia.add_known_peer(mixed);
+        let private_only = PeerId::random();
+        kademlia
+            .service
+            .add_known_address(&private_only, std::iter::once(private.clone()));
+        kademlia.add_known_peer(private_only);
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut substream = MockSubstream::new();
+        substream.expect_poll_ready().times(1).return_once(|_| Poll::Ready(Ok(())));
+        substream.expect_start_send().times(1).return_once(move |response| {
+            tx.send(response).unwrap();
+            Ok(())
+        });
+        substream.expect_poll_flush().times(1).return_once(|_| Poll::Ready(Ok(())));
+
+        let requester = PeerId::random();
+        kademlia
+            .on_message_received(
+                requester,
+                None,
+                BytesMut::from(&KademliaMessage::find_node(PeerId::random().to_bytes())[..]),
+                Substream::new_mock(requester, SubstreamId::from(0usize), Box::new(substream)),
+            )
+            .await
+            .unwrap();
+        kademlia.executor.next().await.unwrap();
+
+        let response = rx.try_recv().unwrap();
+        match KademliaMessage::from_bytes(BytesMut::from(&response[..]), 20) {
+            Some(KademliaMessage::FindNode { peers, .. }) => {
+                assert_eq!(peers.len(), 1);
+                assert_eq!(peers[0].peer, mixed);
+                assert_eq!(
+                    peers[0].addresses(),
+                    vec![public.with(Protocol::P2p(mixed.into()))]
+                );
+            }
+            message => panic!("unexpected message: {message:?}"),
+        }
+
+        assert_eq!(kademlia.closest(&Key::from(PeerId::random())).len(), 2);
     }
 
     #[tokio::test]

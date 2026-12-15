@@ -86,7 +86,8 @@ pub enum RemoteAddressMode {
     /// peers left without addresses are not used as query candidates. DNS addresses are kept.
     ///
     /// Locally supplied addresses (known peers, [`KademliaHandle::add_known_peer()`], addresses
-    /// of connections we dialed) are not affected.
+    /// of connections we dialed) are not affected, but only global addresses are served to
+    /// remote peers.
     GlobalOnly,
 }
 
