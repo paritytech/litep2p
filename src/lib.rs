@@ -593,8 +593,8 @@ impl Litep2p {
 
     /// Add one ore more known addresses for peer.
     ///
-    /// Return value denotes how many addresses were added for the peer.
-    /// Addresses belonging to disabled/unsupported transports will be ignored.
+    /// Return value denotes how many addresses that can be dialed were added for the peer.
+    /// Addresses belonging to disabled/unsupported transports are not dialed.
     pub fn add_known_address(
         &mut self,
         peer: PeerId,

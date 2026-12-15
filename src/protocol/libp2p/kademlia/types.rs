@@ -25,9 +25,7 @@
 //! Kademlia types.
 
 use crate::{
-    protocol::libp2p::kademlia::schema,
-    transport::manager::address::{is_global_multiaddr, AddressRecord, AddressStore},
-    PeerId,
+    protocol::libp2p::kademlia::schema, transport::manager::address::is_global_multiaddr, PeerId,
 };
 
 use multiaddr::Multiaddr;
@@ -39,6 +37,7 @@ use uint::*;
 
 use std::{
     borrow::Borrow,
+    collections::HashSet,
     hash::{Hash, Hasher},
 };
 
@@ -260,8 +259,8 @@ pub struct KademliaPeer {
     /// Peer ID.
     pub(super) peer: PeerId,
 
-    /// Known addresses of peer.
-    pub(super) address_store: AddressStore,
+    /// Known addresses of peer, best first.
+    pub(super) addresses: Vec<Multiaddr>,
 
     /// Connection type.
     pub(super) connection: ConnectionType,
@@ -270,30 +269,17 @@ pub struct KademliaPeer {
 impl KademliaPeer {
     /// Create new [`KademliaPeer`].
     pub fn new(peer: PeerId, addresses: Vec<Multiaddr>, connection: ConnectionType) -> Self {
-        let mut address_store = AddressStore::new();
-
-        for address in addresses.into_iter() {
-            address_store.insert(AddressRecord::from_raw_multiaddr(address));
-        }
-
         Self {
             peer,
-            address_store,
+            addresses,
             connection,
             key: Key::from(peer),
         }
     }
 
-    /// Add the following addresses to the kademlia peer if there's enough space.
-    pub fn push_addresses(&mut self, addresses: impl IntoIterator<Item = Multiaddr>) {
-        for address in addresses {
-            self.address_store.insert(AddressRecord::from_raw_multiaddr(address));
-        }
-    }
-
     /// Returns the best addresses of the peer, bounded in number and in total size.
     pub fn addresses(&self) -> Vec<Multiaddr> {
-        let mut addresses = self.address_store.addresses(MAX_ADDRESSES);
+        let mut addresses: Vec<_> = self.addresses.iter().take(MAX_ADDRESSES).cloned().collect();
         let mut size: usize = addresses.iter().map(Multiaddr::len).sum();
 
         // Drop the longest first, so oversized addresses can't crowd out the others.
@@ -309,7 +295,7 @@ impl KademliaPeer {
 
     /// Remove non-global addresses of the peer.
     pub(super) fn retain_global_addresses(&mut self) {
-        self.address_store.retain(is_global_multiaddr);
+        self.addresses.retain(is_global_multiaddr);
     }
 }
 
@@ -319,18 +305,20 @@ impl TryFrom<&schema::kademlia::Peer> for KademliaPeer {
     fn try_from(record: &schema::kademlia::Peer) -> Result<Self, Self::Error> {
         let peer = PeerId::from_bytes(&record.id).map_err(|_| ())?;
 
-        let mut address_store = AddressStore::new();
-        for address in record.addrs.iter() {
-            let Ok(address) = Multiaddr::try_from(address.clone()) else {
-                continue;
-            };
-            address_store.insert(AddressRecord::from_raw_multiaddr(address));
-        }
+        let mut seen = HashSet::new();
+        let mut addresses: Vec<_> = record
+            .addrs
+            .iter()
+            .filter_map(|address| Multiaddr::try_from(address.clone()).ok())
+            .filter(|address| seen.insert(address.clone()))
+            .collect();
+        addresses.sort_by_key(|address| !is_global_multiaddr(address));
+        addresses.truncate(MAX_ADDRESSES);
 
         Ok(KademliaPeer {
             key: Key::from(peer),
             peer,
-            address_store,
+            addresses,
             connection: ConnectionType::try_from(record.connection)?,
         })
     }
@@ -373,6 +361,25 @@ mod tests {
         addresses.sort_by_key(Multiaddr::len);
         assert_eq!(addresses, vec![small, medium]);
         assert_eq!(schema::kademlia::Peer::from(&peer).addrs.len(), 2);
+    }
+
+    #[test]
+    fn addresses_keep_their_order() {
+        let private = "/ip4/10.0.0.1/tcp/30333".parse::<Multiaddr>().unwrap();
+        let public = "/ip4/1.1.1.1/tcp/30333".parse::<Multiaddr>().unwrap();
+        let peer = KademliaPeer::new(
+            PeerId::random(),
+            vec![private.clone(), public.clone()],
+            ConnectionType::NotConnected,
+        );
+        assert_eq!(peer.addresses(), vec![private.clone(), public.clone()]);
+
+        let record = schema::kademlia::Peer {
+            addrs: [&private, &public, &private].iter().map(|address| address.to_vec()).collect(),
+            ..(&peer).into()
+        };
+        let received = KademliaPeer::try_from(&record).unwrap();
+        assert_eq!(received.addresses(), vec![public, private]);
     }
 
     #[test]

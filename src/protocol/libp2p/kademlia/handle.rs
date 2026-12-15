@@ -76,17 +76,22 @@ pub enum IncomingRecordValidationMode {
     Automatic,
 }
 
-/// Which addresses received from remote peers are accepted.
+/// Which addresses are accepted from and served to remote peers.
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub enum RemoteAddressMode {
-    /// Accept all addresses.
+    /// Accept all addresses and serve all addresses of a peer known to the transport manager,
+    /// including those added by other protocols or [`crate::Litep2p::add_known_address()`].
     All,
+
+    /// Accept all addresses, but serve only global addresses to remote peers.
+    ServeGlobalOnly,
 
     /// Drop non-global IP addresses of peers and providers received from remote peers. Closer
     /// peers left without addresses are not used as query candidates. DNS addresses are kept.
     ///
     /// Locally supplied addresses (known peers, [`KademliaHandle::add_known_peer()`], addresses
-    /// of connections we dialed) are not affected.
+    /// of connections we dialed) are not affected, but only global addresses are served to
+    /// remote peers.
     GlobalOnly,
 }
 
@@ -212,7 +217,8 @@ pub enum KademliaEvent {
     /// this event unless some upper-level protocols has user for this information.
     ///
     /// If the mode was set to `Manual`, user should call [`KademliaHandle::add_known_peer()`]
-    /// in order to add the peers to routing table.
+    /// in order to add the peers to routing table, giving only addresses the peer reported
+    /// itself or that are otherwise trusted.
     RoutingTableUpdate {
         /// Peers proven to operate in server mode.
         peers: Vec<PeerId>,
@@ -336,6 +342,9 @@ impl KademliaHandle {
     }
 
     /// Add known peer.
+    ///
+    /// The addresses rank above addresses learned from other peers and are kept even if no
+    /// installed transport can dial them. The peer is added only if one of them is accepted.
     pub async fn add_known_peer(&self, peer: PeerId, addresses: Vec<Multiaddr>) {
         let _ = self.cmd_tx.send(KademliaCommand::AddKnownPeer { peer, addresses }).await;
     }

@@ -24,18 +24,17 @@ use crate::{
     error::{Error, ImmediateDialError, SubstreamError},
     protocol::{
         libp2p::kademlia::{
-            bucket::KBucketEntry,
             executor::{QueryContext, QueryExecutor, QueryResult},
             message::KademliaMessage,
             query::{QueryAction, QueryEngine},
             routing_table::RoutingTable,
             store::{MemoryStore, MemoryStoreAction},
-            types::{ConnectionType, KademliaPeer, Key},
+            types::{ConnectionType, KademliaPeer, Key, MAX_ADDRESSES},
         },
         Direction, TransportEvent, TransportService,
     },
     substream::Substream,
-    transport::Endpoint,
+    transport::manager::address::is_global_multiaddr,
     types::SubstreamId,
     PeerId,
 };
@@ -187,21 +186,13 @@ pub(crate) struct Kademlia {
 
 impl Kademlia {
     /// Create new [`Kademlia`].
-    pub(crate) fn new(mut service: TransportService, config: Config) -> Self {
+    pub(crate) fn new(service: TransportService, config: Config) -> Self {
         let local_peer_id = service.local_peer_id();
         let local_key = Key::from(service.local_peer_id());
-        let mut routing_table = RoutingTable::new(local_key.clone());
-
-        for (peer, addresses) in config.known_peers {
-            tracing::trace!(target: LOG_TARGET, ?peer, ?addresses, "add bootstrap peer");
-
-            routing_table.add_known_peer(peer, addresses.clone(), ConnectionType::NotConnected);
-            service.add_known_address(&peer, addresses.into_iter());
-        }
-
+        let routing_table = RoutingTable::new(local_key.clone());
         let store = MemoryStore::with_config(local_peer_id, config.memory_store_config);
 
-        Self {
+        let mut kademlia = Self {
             service,
             routing_table,
             peers: HashMap::new(),
@@ -221,7 +212,17 @@ impl Kademlia {
             replication_factor: config.replication_factor,
             max_message_size: config.max_message_size,
             engine: QueryEngine::new(local_peer_id, config.replication_factor, PARALLELISM_FACTOR),
+        };
+
+        for (peer, addresses) in config.known_peers {
+            tracing::trace!(target: LOG_TARGET, ?peer, ?addresses, "add bootstrap peer");
+
+            if kademlia.service.add_preferred_address(&peer, addresses.into_iter()) > 0 {
+                kademlia.add_known_peer(peer);
+            }
         }
+
+        kademlia
     }
 
     /// Allocate next query ID.
@@ -231,11 +232,64 @@ impl Kademlia {
         QueryId(query_id)
     }
 
+    /// Get the closest routing table peers to `target` that have known addresses.
+    fn closest<K: Clone>(&self, target: &Key<K>) -> Vec<KademliaPeer> {
+        self.closest_with(target, |_| true)
+    }
+
+    /// Get the closest routing table peers to `target` that have addresses we may share.
+    fn closest_for_remote<K: Clone>(&self, target: &Key<K>) -> Vec<KademliaPeer> {
+        let global_only = self.remote_address_mode != RemoteAddressMode::All;
+
+        self.closest_with(target, |address| {
+            !global_only || is_global_multiaddr(address)
+        })
+    }
+
+    fn closest_with<K: Clone>(
+        &self,
+        target: &Key<K>,
+        filter: impl Fn(&Multiaddr) -> bool,
+    ) -> Vec<KademliaPeer> {
+        self.routing_table
+            .closest(target)
+            .filter_map(|entry| {
+                let addresses: Vec<_> = self
+                    .service
+                    .addresses(&entry.peer, usize::MAX)
+                    .into_iter()
+                    .filter(&filter)
+                    .take(MAX_ADDRESSES)
+                    .collect();
+
+                (!addresses.is_empty())
+                    .then(|| KademliaPeer::new(entry.peer, addresses, entry.connection))
+            })
+            .take(self.replication_factor)
+            .collect()
+    }
+
+    /// Add `peer` to the routing table if its addresses are known.
+    fn add_known_peer(&mut self, peer: PeerId) {
+        if self.service.addresses(&peer, 1).is_empty() {
+            tracing::debug!(target: LOG_TARGET, ?peer, "no known addresses for routing table peer");
+            return;
+        }
+
+        self.routing_table.add_known_peer(peer, self.connection_type(&peer));
+    }
+
+    fn connection_type(&self, peer: &PeerId) -> ConnectionType {
+        self.peers
+            .get(peer)
+            .map_or(ConnectionType::NotConnected, |_| ConnectionType::Connected)
+    }
+
     /// Connection established to remote peer.
-    fn on_connection_established(&mut self, peer: PeerId, endpoint: Endpoint) {
+    fn on_connection_established(&mut self, peer: PeerId) {
         tracing::trace!(target: LOG_TARGET, ?peer, "connection established");
 
-        self.routing_table.on_connection_established(Key::from(peer), endpoint);
+        self.routing_table.on_connection_established(Key::from(peer));
 
         // Peers without pending actions are not added to `self.peers`, as they may not support
         // our Kademlia protocol.
@@ -301,8 +355,8 @@ impl Kademlia {
             });
         }
 
-        if let KBucketEntry::Occupied(entry) = self.routing_table.entry(Key::from(peer)) {
-            entry.connection = ConnectionType::NotConnected;
+        if let Some(node) = self.routing_table.get_mut(&Key::from(peer)) {
+            node.connection = ConnectionType::NotConnected;
         }
     }
 
@@ -436,17 +490,9 @@ impl Kademlia {
             peers: vec![proven.peer],
         });
 
-        if !std::matches!(self.update_mode, RoutingTableUpdateMode::Automatic) {
-            return;
+        if std::matches!(self.update_mode, RoutingTableUpdateMode::Automatic) {
+            self.add_known_peer(proven.peer);
         }
-
-        self.routing_table.add_known_peer(
-            proven.peer,
-            proven.addresses(),
-            self.peers
-                .get(&proven.peer)
-                .map_or(ConnectionType::NotConnected, |_| ConnectionType::Connected),
-        );
     }
 
     // Dropped if the user lags behind, so remote peers can't stall Kademlia (and with it every
@@ -534,8 +580,7 @@ impl Kademlia {
 
                         let response = KademliaMessage::find_node_response(
                             &target,
-                            self.routing_table
-                                .closest(&Key::new(target.as_ref()), self.replication_factor),
+                            self.closest_for_remote(&Key::new(target.as_ref())),
                             self.max_message_size,
                         );
                         self.send_response(peer, response, substream);
@@ -621,9 +666,7 @@ impl Kademlia {
                         );
 
                         let value = self.store.get(&key).cloned();
-                        let closest_peers = self
-                            .routing_table
-                            .closest(&Key::new(key.as_ref()), self.replication_factor);
+                        let closest_peers = self.closest_for_remote(&Key::new(key.as_ref()));
 
                         let response = KademliaMessage::get_value_response(
                             key,
@@ -754,9 +797,7 @@ impl Kademlia {
                             p.addresses = self.service.public_addresses().get_addresses();
                         }
 
-                        let closer_peers = self
-                            .routing_table
-                            .closest(&Key::new(key.as_ref()), self.replication_factor);
+                        let closer_peers = self.closest_for_remote(&Key::new(key.as_ref()));
 
                         let response = KademliaMessage::get_providers_response(
                             providers,
@@ -812,8 +853,6 @@ impl Kademlia {
     /// Handle dial failure.
     fn on_dial_failure(&mut self, peer: PeerId, addresses: Vec<Multiaddr>) {
         tracing::trace!(target: LOG_TARGET, ?peer, ?addresses, "failed to dial peer");
-
-        self.routing_table.on_dial_failure(Key::from(peer), &addresses);
 
         let Some(actions) = self.pending_dials.remove(&peer) else {
             return;
@@ -1102,8 +1141,8 @@ impl Kademlia {
 
             tokio::select! {
                 event = self.service.next() => match event {
-                    Some(TransportEvent::ConnectionEstablished { peer, endpoint }) =>
-                        self.on_connection_established(peer, endpoint),
+                    Some(TransportEvent::ConnectionEstablished { peer, .. }) =>
+                        self.on_connection_established(peer),
                     Some(TransportEvent::ConnectionClosed { peer }) => {
                         self.disconnect_peer(peer, None).await;
                     }
@@ -1231,8 +1270,7 @@ impl Kademlia {
                             self.engine.start_find_node(
                                 query_id,
                                 peer,
-                                self.routing_table
-                                    .closest(&Key::from(peer), self.replication_factor)
+                                self.closest(&Key::from(peer))
                                     .into()
                             );
                         }
@@ -1260,7 +1298,7 @@ impl Kademlia {
                             self.engine.start_put_record(
                                 query_id,
                                 record,
-                                self.routing_table.closest(&key, self.replication_factor).into(),
+                                self.closest(&key).into(),
                                 quorum,
                             );
                         }
@@ -1288,18 +1326,16 @@ impl Kademlia {
                             }
 
                             // Put the record to the specified peers.
-                            let peers = peers.into_iter().filter_map(|peer| {
-                                if peer == self.service.local_peer_id() {
-                                    return None;
-                                }
-
-                                match self.routing_table.entry(Key::from(peer)) {
-                                    KBucketEntry::Occupied(entry) => Some(entry.clone()),
-                                    KBucketEntry::Vacant(entry) if !entry.address_store.is_empty() =>
-                                        Some(entry.clone()),
-                                    _ => None,
-                                }
-                            }).collect();
+                            let local_peer_id = self.service.local_peer_id();
+                            let peers = peers
+                                .into_iter()
+                                .filter(|peer| *peer != local_peer_id)
+                                .map(|peer| KademliaPeer::new(
+                                    peer,
+                                    self.service.addresses(&peer, MAX_ADDRESSES),
+                                    self.connection_type(&peer),
+                                ))
+                                .collect();
 
                             self.engine.start_put_record_to_peers(
                                 query_id,
@@ -1331,8 +1367,7 @@ impl Kademlia {
                                     query_id,
                                     key.clone(),
                                     provider,
-                                    self.routing_table
-                                        .closest(&Key::new(key), self.replication_factor)
+                                    self.closest(&Key::new(key))
                                         .into(),
                                     quorum,
                                 );
@@ -1389,8 +1424,7 @@ impl Kademlia {
                                     self.engine.start_get_record(
                                         query_id,
                                         key.clone(),
-                                        self.routing_table
-                                            .closest(&Key::new(key), self.replication_factor)
+                                        self.closest(&Key::new(key))
                                             .into(),
                                         quorum,
                                         local_record,
@@ -1407,8 +1441,7 @@ impl Kademlia {
                             self.engine.start_get_providers(
                                 query_id,
                                 key.clone(),
-                                self.routing_table
-                                    .closest(&Key::new(key), self.replication_factor)
+                                self.closest(&Key::new(key))
                                     .into(),
                                 known_providers,
                             );
@@ -1421,18 +1454,12 @@ impl Kademlia {
                                 "add known peer",
                             );
 
-                            self.routing_table.add_known_peer(
-                                peer,
-                                addresses.clone(),
-                                self.peers
-                                    .get(&peer)
-                                    .map_or(
-                                        ConnectionType::NotConnected,
-                                        |_| ConnectionType::Connected,
-                                    ),
-                            );
-                            self.service.add_known_address(&peer, addresses.into_iter());
-
+                            // The addresses already known to the manager may come from third
+                            // parties, so they alone don't admit the peer.
+                            if self.service.add_preferred_address(&peer, addresses.into_iter()) > 0
+                            {
+                                self.add_known_peer(peer);
+                            }
                         }
                         Some(KademliaCommand::StoreRecord { mut record }) => {
                             tracing::debug!(
@@ -1468,8 +1495,7 @@ impl Kademlia {
                             query_id,
                             provided_key.clone(),
                             provider,
-                            self.routing_table
-                                .closest(&Key::new(provided_key), self.replication_factor)
+                            self.closest(&Key::new(provided_key))
                                 .into(),
                             quorum,
                         );
@@ -1495,7 +1521,7 @@ mod tests {
             manager::{
                 SubstreamKeepAlive, SupportedTransport, TransportManager, TransportManagerBuilder,
             },
-            KEEP_ALIVE_TIMEOUT,
+            Endpoint, KEEP_ALIVE_TIMEOUT,
         },
         types::protocol::ProtocolName,
         ConnectionId,
@@ -1658,88 +1684,80 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn check_address_store_routing_table_updates() {
+    async fn add_known_peer_command_without_accepted_addresses_ignored() {
+        let (mut kademlia, context, _manager) = make_kademlia();
+        let referred = PeerId::random();
+        let misreported = PeerId::random();
+        let reported = PeerId::random();
+        let address = Multiaddr::from_str("/ip4/1.1.1.1/tcp/30333").unwrap();
+        let foreign = address.clone().with(Protocol::P2p(PeerId::random().into()));
+
+        for peer in [referred, misreported] {
+            kademlia.service.add_known_address(&peer, std::iter::once(address.clone()));
+        }
+        for (peer, addresses) in [
+            (referred, vec![]),
+            (misreported, vec![foreign]),
+            (reported, vec![address]),
+        ] {
+            context
+                ._cmd_tx
+                .send(KademliaCommand::AddKnownPeer { peer, addresses })
+                .await
+                .unwrap();
+        }
+        assert!(futures::poll!(std::pin::pin!(kademlia.event_loop())).is_pending());
+
+        assert!(kademlia.routing_table.get_mut(&Key::from(referred)).is_none());
+        assert!(kademlia.routing_table.get_mut(&Key::from(misreported)).is_none());
+        assert!(kademlia.routing_table.get_mut(&Key::from(reported)).is_some());
+    }
+
+    #[tokio::test]
+    async fn referred_addresses_dont_crowd_out_known_ones() {
+        let (mut kademlia, context, _manager) = make_kademlia();
+        let honest = PeerId::random();
+        let junk = |ports: std::ops::Range<u16>| {
+            ports
+                .map(|port| Multiaddr::from_str(&format!("/ip4/9.9.9.9/tcp/{port}")).unwrap())
+                .collect::<Vec<_>>()
+        };
+        let real = Multiaddr::from_str("/ip4/1.1.1.1/tcp/30333").unwrap();
+
+        kademlia.register_discovered_peers(&[
+            KademliaPeer::new(honest, junk(0..32), ConnectionType::NotConnected),
+            KademliaPeer::new(honest, junk(32..64), ConnectionType::NotConnected),
+        ]);
+        context
+            ._cmd_tx
+            .send(KademliaCommand::AddKnownPeer {
+                peer: honest,
+                addresses: vec![real.clone()],
+            })
+            .await
+            .unwrap();
+        assert!(futures::poll!(std::pin::pin!(kademlia.event_loop())).is_pending());
+
+        let closest = kademlia.closest_for_remote(&Key::from(honest));
+        assert_eq!(closest[0].peer, honest);
+        assert_eq!(
+            closest[0].addresses()[0],
+            real.with(Protocol::P2p(honest.into()))
+        );
+    }
+
+    #[tokio::test]
+    async fn peers_without_known_addresses_not_added_to_routing_table() {
         let (mut kademlia, _context, _manager) = make_kademlia();
-
         let peer = PeerId::random();
-        let address_a = Multiaddr::from_str("/dns/domain1.com/tcp/30333")
-            .unwrap()
-            .with(Protocol::P2p(peer.into()));
-        let address_b = Multiaddr::from_str("/dns/domain1.com/tcp/30334")
-            .unwrap()
-            .with(Protocol::P2p(peer.into()));
-        let address_c = Multiaddr::from_str("/dns/domain1.com/tcp/30339")
-            .unwrap()
-            .with(Protocol::P2p(peer.into()));
 
-        // Added only with address a.
-        kademlia.routing_table.add_known_peer(
-            peer,
-            vec![address_a.clone()],
-            ConnectionType::NotConnected,
-        );
+        kademlia.add_known_peer(peer);
+        assert!(kademlia.routing_table.get_mut(&Key::from(peer)).is_none());
 
-        // Check peer addresses.
-        match kademlia.routing_table.entry(Key::from(peer)) {
-            KBucketEntry::Occupied(entry) => {
-                assert_eq!(entry.addresses(), vec![address_a.clone()]);
-            }
-            _ => panic!("Peer not found in routing table"),
-        };
-
-        // Report successful connection with address b via dialer endpoint.
-        kademlia.on_connection_established(
-            peer,
-            Endpoint::Dialer {
-                address: address_b.clone(),
-                connection_id: ConnectionId::from(0),
-            },
-        );
-
-        // Address B has a higher priority, as it was detected via the dialing mechanism of the
-        // transport manager, while address A is not dialed yet.
-        match kademlia.routing_table.entry(Key::from(peer)) {
-            KBucketEntry::Occupied(entry) => {
-                assert_eq!(
-                    entry.addresses(),
-                    vec![address_b.clone(), address_a.clone()]
-                );
-            }
-            _ => panic!("Peer not found in routing table"),
-        };
-
-        // Report successful connection with a random address via listener endpoint.
-        kademlia.on_connection_established(
-            peer,
-            Endpoint::Listener {
-                address: address_c.clone(),
-                connection_id: ConnectionId::from(0),
-            },
-        );
-        // Address C was not added, as the peer has dialed us possibly on an ephemeral port.
-        match kademlia.routing_table.entry(Key::from(peer)) {
-            KBucketEntry::Occupied(entry) => {
-                assert_eq!(
-                    entry.addresses(),
-                    vec![address_b.clone(), address_a.clone()]
-                );
-            }
-            _ => panic!("Peer not found in routing table"),
-        };
-
-        // Address B fails two times (which gives it a lower score than A) and
-        // makes it subject to removal.
-        kademlia.on_dial_failure(peer, vec![address_b.clone(), address_b.clone()]);
-
-        match kademlia.routing_table.entry(Key::from(peer)) {
-            KBucketEntry::Occupied(entry) => {
-                assert_eq!(
-                    entry.addresses(),
-                    vec![address_a.clone(), address_b.clone()]
-                );
-            }
-            _ => panic!("Peer not found in routing table"),
-        };
+        let address = Multiaddr::from_str("/ip4/1.1.1.1/tcp/30333").unwrap();
+        kademlia.service.add_known_address(&peer, std::iter::once(address));
+        kademlia.add_known_peer(peer);
+        assert!(kademlia.routing_table.get_mut(&Key::from(peer)).is_some());
     }
 
     #[tokio::test]
@@ -1799,6 +1817,10 @@ mod tests {
             ConnectionType::NotConnected,
         );
 
+        kademlia
+            .service
+            .add_known_address(&responder_peer, responder.addresses().into_iter());
+
         let query_id = QueryId(0);
         kademlia.engine.start_find_node(
             query_id,
@@ -1829,14 +1851,8 @@ mod tests {
         kademlia.insert_proven_server(&proven);
 
         // only the responder was inserted into the routing table
-        assert!(std::matches!(
-            kademlia.routing_table.entry(Key::from(responder_peer)),
-            KBucketEntry::Occupied(_)
-        ));
-        assert!(std::matches!(
-            kademlia.routing_table.entry(Key::from(discovered_peer)),
-            KBucketEntry::Vacant(_)
-        ));
+        assert!(kademlia.routing_table.get_mut(&Key::from(responder_peer)).is_some());
+        assert!(kademlia.routing_table.get_mut(&Key::from(discovered_peer)).is_none());
 
         // the discovered peer is reported to the user, followed by the routing table update
         // of the proven responder
@@ -1868,6 +1884,10 @@ mod tests {
             ConnectionType::NotConnected,
         );
 
+        kademlia
+            .service
+            .add_known_address(&responder_peer, responder.addresses().into_iter());
+
         let query_id = QueryId(0);
         let record = Record::new(RecordKey::from(vec![1, 2, 3]), vec![4, 5, 6]);
         kademlia.engine.start_put_record_to_found_nodes_requests_tracking(
@@ -1896,10 +1916,7 @@ mod tests {
             .unwrap();
 
         // answering the `PUT_VALUE` proves the responder operates in server mode
-        assert!(std::matches!(
-            kademlia.routing_table.entry(Key::from(responder_peer)),
-            KBucketEntry::Occupied(_)
-        ));
+        assert!(kademlia.routing_table.get_mut(&Key::from(responder_peer)).is_some());
         match context.event_rx.try_recv() {
             Ok(KademliaEvent::RoutingTableUpdate { peers }) => {
                 assert_eq!(peers, vec![responder_peer]);
@@ -2021,6 +2038,29 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn put_record_to_peers_outside_routing_table() {
+        let (mut kademlia, context, _manager) = make_kademlia();
+        let peer = PeerId::random();
+        let address = Multiaddr::from_str("/ip4/1.1.1.1/tcp/30333").unwrap();
+        kademlia.service.add_known_address(&peer, std::iter::once(address));
+
+        context
+            ._cmd_tx
+            .send(KademliaCommand::PutRecordToPeers {
+                record: Record::new(RecordKey::from(vec![1, 2, 3]), vec![4, 5, 6]),
+                query_id: QueryId(0),
+                peers: vec![peer],
+                update_local_store: false,
+                quorum: Quorum::All,
+            })
+            .await
+            .unwrap();
+        assert!(futures::poll!(std::pin::pin!(kademlia.event_loop())).is_pending());
+
+        assert!(kademlia.pending_dials.contains_key(&peer));
+    }
+
+    #[tokio::test]
     async fn put_record_to_unreachable_peer_fails_query() {
         let (mut kademlia, _context, _manager) = make_kademlia();
         let peer = KademliaPeer::new(PeerId::random(), vec![], ConnectionType::NotConnected);
@@ -2090,10 +2130,7 @@ mod tests {
             )],
         );
 
-        kademlia.on_connection_established(
-            peer,
-            Endpoint::listener(Multiaddr::empty(), ConnectionId::from(0usize)),
-        );
+        kademlia.on_connection_established(peer);
 
         assert!(std::matches!(
             kademlia.engine.next_action(),
@@ -2137,12 +2174,12 @@ mod tests {
             })
             .await
             .unwrap();
-        let Some(TransportEvent::ConnectionEstablished { peer, endpoint }) =
+        let Some(TransportEvent::ConnectionEstablished { peer, .. }) =
             kademlia.service.next().await
         else {
             panic!("expected `ConnectionEstablished`");
         };
-        kademlia.on_connection_established(peer, endpoint);
+        kademlia.on_connection_established(peer);
 
         let Ok(ProtocolCommand::OpenSubstream { substream_id, .. }) = connection_rx.try_recv()
         else {
@@ -2308,13 +2345,12 @@ mod tests {
         kademlia.pending_dials.insert(peer, vec![PeerAction::SendFindNode(QueryId(1))]);
 
         let Some(TransportEvent::ConnectionEstablished {
-            peer: connected,
-            endpoint,
+            peer: connected, ..
         }) = kademlia.service.next().await
         else {
             panic!("expected queued `ConnectionEstablished`");
         };
-        kademlia.on_connection_established(connected, endpoint);
+        kademlia.on_connection_established(connected);
 
         assert!(kademlia.pending_dials.is_empty());
         let queries: HashSet<_> = kademlia.peers[&peer]
@@ -2395,12 +2431,12 @@ mod tests {
             })
             .await
             .unwrap();
-        let Some(TransportEvent::ConnectionEstablished { peer, endpoint }) =
+        let Some(TransportEvent::ConnectionEstablished { peer, .. }) =
             kademlia.service.next().await
         else {
             panic!("expected `ConnectionEstablished`");
         };
-        kademlia.on_connection_established(peer, endpoint);
+        kademlia.on_connection_established(peer);
 
         let put_record = |query| QueryAction::PutRecordToFoundNodes {
             query,
@@ -2506,6 +2542,90 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn closest_peers_have_the_addresses_of_the_manager() {
+        let (mut kademlia, _context, _manager) = make_kademlia();
+        let known = PeerId::random();
+        let unknown = PeerId::random();
+        let address = Multiaddr::from_str("/ip4/1.1.1.1/tcp/30333").unwrap();
+
+        for peer in [known, unknown] {
+            kademlia.routing_table.add_known_peer(peer, ConnectionType::NotConnected);
+        }
+        kademlia.service.add_known_address(&known, std::iter::once(address.clone()));
+
+        let closest = kademlia.closest(&Key::from(PeerId::random()));
+        assert_eq!(closest.len(), 1);
+        assert_eq!(closest[0].peer, known);
+        assert_eq!(
+            closest[0].addresses(),
+            vec![address.with(Protocol::P2p(known.into()))]
+        );
+    }
+
+    #[tokio::test]
+    async fn only_global_addresses_served_in_global_only_mode() {
+        only_global_addresses_served(RemoteAddressMode::GlobalOnly).await;
+    }
+
+    #[tokio::test]
+    async fn only_global_addresses_served_in_serve_global_only_mode() {
+        only_global_addresses_served(RemoteAddressMode::ServeGlobalOnly).await;
+    }
+
+    async fn only_global_addresses_served(mode: RemoteAddressMode) {
+        let (mut kademlia, _context, _manager) = make_kademlia_with(KademliaMode::Server, mode);
+        let public = Multiaddr::from_str("/ip4/1.1.1.1/tcp/30333").unwrap();
+        let private = Multiaddr::from_str("/ip4/10.0.0.1/tcp/30333").unwrap();
+
+        let mixed = PeerId::random();
+        kademlia
+            .service
+            .add_known_address(&mixed, [private.clone(), public.clone()].into_iter());
+        kademlia.add_known_peer(mixed);
+        let private_only = PeerId::random();
+        kademlia
+            .service
+            .add_known_address(&private_only, std::iter::once(private.clone()));
+        kademlia.add_known_peer(private_only);
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut substream = MockSubstream::new();
+        substream.expect_poll_ready().times(1).return_once(|_| Poll::Ready(Ok(())));
+        substream.expect_start_send().times(1).return_once(move |response| {
+            tx.send(response).unwrap();
+            Ok(())
+        });
+        substream.expect_poll_flush().times(1).return_once(|_| Poll::Ready(Ok(())));
+
+        let requester = PeerId::random();
+        kademlia
+            .on_message_received(
+                requester,
+                None,
+                BytesMut::from(&KademliaMessage::find_node(PeerId::random().to_bytes())[..]),
+                Substream::new_mock(requester, SubstreamId::from(0usize), Box::new(substream)),
+            )
+            .await
+            .unwrap();
+        kademlia.executor.next().await.unwrap();
+
+        let response = rx.try_recv().unwrap();
+        match KademliaMessage::from_bytes(BytesMut::from(&response[..]), 20) {
+            Some(KademliaMessage::FindNode { peers, .. }) => {
+                assert_eq!(peers.len(), 1);
+                assert_eq!(peers[0].peer, mixed);
+                assert_eq!(
+                    peers[0].addresses(),
+                    vec![public.with(Protocol::P2p(mixed.into()))]
+                );
+            }
+            message => panic!("unexpected message: {message:?}"),
+        }
+
+        assert_eq!(kademlia.closest(&Key::from(PeerId::random())).len(), 2);
+    }
+
+    #[tokio::test]
     async fn referred_addresses_dont_overflow_find_node_response() {
         let (mut kademlia, _context, _manager) = make_kademlia();
 
@@ -2519,6 +2639,7 @@ mod tests {
         let real = Multiaddr::from_str("/ip4/1.1.1.1/tcp/30333").unwrap();
 
         for addresses in [[vec![real.clone()], fat(0..32)].concat(), fat(32..64)] {
+            kademlia.service.add_known_address(&honest, addresses.clone().into_iter());
             kademlia.insert_proven_server(&KademliaPeer::new(
                 honest,
                 addresses,
@@ -2526,11 +2647,9 @@ mod tests {
             ));
         }
         for _ in 0..19 {
-            kademlia.routing_table.add_known_peer(
-                PeerId::random(),
-                vec![real.clone()],
-                ConnectionType::NotConnected,
-            );
+            let peer = PeerId::random();
+            kademlia.service.add_known_address(&peer, std::iter::once(real.clone()));
+            kademlia.routing_table.add_known_peer(peer, ConnectionType::NotConnected);
         }
 
         let (tx, rx) = std::sync::mpsc::channel();

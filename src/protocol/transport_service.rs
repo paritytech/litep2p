@@ -581,7 +581,7 @@ impl TransportService {
 
     /// Add one or more addresses for `peer`.
     ///
-    /// The list is filtered for duplicates and unsupported transports.
+    /// The list is filtered for duplicates. Addresses of unsupported transports are not dialed.
     pub fn add_known_address(&mut self, peer: &PeerId, addresses: impl Iterator<Item = Multiaddr>) {
         let addresses: HashSet<Multiaddr> = addresses
             .map(|address| {
@@ -594,6 +594,22 @@ impl TransportService {
             .collect();
 
         self.transport_handle.add_known_address(peer, addresses.into_iter());
+    }
+
+    /// Add addresses of `peer` that rank above the ones learned from other peers.
+    ///
+    /// Returns the number of them kept in the address store.
+    pub(crate) fn add_preferred_address(
+        &mut self,
+        peer: &PeerId,
+        addresses: impl Iterator<Item = Multiaddr>,
+    ) -> usize {
+        self.transport_handle.add_preferred_address(peer, addresses)
+    }
+
+    /// Get the `limit` best known addresses of `peer`.
+    pub(crate) fn addresses(&self, peer: &PeerId, limit: usize) -> Vec<Multiaddr> {
+        self.transport_handle.addresses(peer, limit)
     }
 
     /// Open substream to `peer`.
