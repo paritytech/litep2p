@@ -46,6 +46,11 @@ pub mod scores {
     /// This gives public addresses a slight priority over private addresses
     /// when all addresses are untested (private addresses start at 0).
     pub const PUBLIC_ADDRESS_BONUS: i32 = 1i32;
+
+    /// Initial score for addresses that no installed transport can dial.
+    ///
+    /// Untested dialable addresses, even private ones, rank above and evict them.
+    pub const UNDIALABLE_ADDRESS: i32 = -1i32 - PUBLIC_ADDRESS_BONUS;
 }
 
 #[allow(clippy::derived_hash_with_manual_eq)]
@@ -239,14 +244,13 @@ impl AddressStore {
     /// Insert the address record into [`AddressStore`] with the provided score.
     ///
     /// If the address is not in the store, it will be inserted with a bonus for public addresses.
-    /// Otherwise, the score will be updated only for connection events (non-zero scores),
-    /// not for re-adding the same address which should not overwrite connection history.
+    /// Otherwise, the score will be updated only for connection events, not for re-adding
+    /// the same address which should not overwrite connection history.
     pub fn insert(&mut self, record: AddressRecord) {
         if let Entry::Occupied(mut occupied) = self.addresses.entry(record.address.clone()) {
-            // Only update score for connection events (non-zero scores).
-            // Re-adding an address (score 0) via rediscovery should not wipe out
-            // connection success/failure history.
-            if record.score != 0 {
+            // Re-adding an address via rediscovery should not wipe out connection
+            // success/failure history or the public bonus.
+            if record.score != 0 && record.score != scores::UNDIALABLE_ADDRESS {
                 occupied.get_mut().update_score(record.score);
             }
             return;
@@ -272,7 +276,7 @@ impl AddressStore {
         //  - an address that is not dialed yet (with score zero) will be preferred over an address
         //  that already failed (with negative score).
         //  - an address only evicts strictly worse ones, judged without the public bonus. Untested
-        //  addresses can therefore only replace failed ones.
+        //  addresses can therefore only replace failed or undialable ones.
         if self.addresses.len() >= self.max_capacity {
             let min_record = self
                 .addresses
@@ -281,7 +285,8 @@ impl AddressStore {
                 .cloned()
                 .expect("There is at least one element checked above; qed");
 
-            if score <= min_record.score {
+            // Referred undialable addresses only take free slots.
+            if score == scores::UNDIALABLE_ADDRESS || score <= min_record.score {
                 return;
             }
             self.addresses.remove(min_record.address());
@@ -610,6 +615,32 @@ mod tests {
 
         // Score should still reflect the failure, not 0.
         assert_eq!(store.addresses.get(&address).unwrap().score, failure_score);
+    }
+
+    #[test]
+    fn reinsert_keeps_public_bonus_of_undialable_address() {
+        let mut store = AddressStore::new();
+        let peer = PeerId::random();
+        let public: Multiaddr = "/ip4/1.1.1.1/udp/1/webrtc-direct".parse().unwrap();
+        let private: Multiaddr = "/ip4/192.168.1.1/udp/1/webrtc-direct".parse().unwrap();
+
+        for _ in 0..2 {
+            for address in [&public, &private] {
+                store.insert(AddressRecord::new(
+                    &peer,
+                    address.clone(),
+                    scores::UNDIALABLE_ADDRESS,
+                ));
+            }
+        }
+
+        let public = public.with(Protocol::P2p(peer.into()));
+        let private = private.with(Protocol::P2p(peer.into()));
+        assert_eq!(
+            store.addresses.get(&public).unwrap().score,
+            scores::UNDIALABLE_ADDRESS + scores::PUBLIC_ADDRESS_BONUS
+        );
+        assert_eq!(store.addresses(2), vec![public, private]);
     }
 
     #[test]
