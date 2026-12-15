@@ -47,6 +47,9 @@ pub struct RoutingTable {
 
     /// K-buckets.
     buckets: Vec<KBucket>,
+
+    /// Next k-bucket to revalidate.
+    next_revalidated: usize,
 }
 
 /// A (type-safe) index into a `KBucketsTable`, i.e. a non-negative integer in the
@@ -105,6 +108,7 @@ impl RoutingTable {
         RoutingTable {
             local_key,
             buckets: (0..NUM_BUCKETS).map(|_| KBucket::new()).collect(),
+            next_revalidated: 0,
         }
     }
 
@@ -124,7 +128,8 @@ impl RoutingTable {
 
     /// Update the addresses of the peer on dial failures.
     ///
-    /// The addresses are updated with a negative score making them subject to removal.
+    /// The addresses are updated with a negative score making them subject to removal, and a
+    /// disconnected peer is marked as `CannotConnect`.
     /// If the peer was being probed, it is replaced by the peer waiting for its slot.
     pub fn on_dial_failure(&mut self, key: Key<PeerId>, addresses: &[Multiaddr]) {
         tracing::trace!(
@@ -145,6 +150,10 @@ impl RoutingTable {
                     address.clone(),
                     scores::CONNECTION_FAILURE,
                 ));
+            }
+
+            if entry.connection != ConnectionType::Connected {
+                entry.connection = ConnectionType::CannotConnect;
             }
         }
 
@@ -178,10 +187,16 @@ impl RoutingTable {
         self.buckets[index.get()].on_connected(&key)
     }
 
-    /// Mark the peer as most recently seen without changing its connection state.
+    /// Mark the peer as most recently seen and reachable, without marking it connected.
     pub fn on_seen(&mut self, key: Key<PeerId>) {
-        if let Some(index) = BucketIndex::new(&self.local_key.distance(&key)) {
-            self.buckets[index.get()].on_seen(&key);
+        let Some(index) = BucketIndex::new(&self.local_key.distance(&key)) else {
+            return;
+        };
+
+        if let Some(entry) = self.buckets[index.get()].on_seen(&key) {
+            if entry.connection == ConnectionType::CannotConnect {
+                entry.connection = ConnectionType::NotConnected;
+            }
         }
     }
 
@@ -202,8 +217,8 @@ impl RoutingTable {
     ///  - the local node is being added
     ///  - the k-bucket is full and has a peer pending or no disconnected peers
     ///
-    /// If the k-bucket is full, the peer is kept pending and the least recently seen disconnected
-    /// peer is returned to be probed.
+    /// If the k-bucket is full, the peer is kept pending and a disconnected peer is returned to be
+    /// probed: the least recently seen unreachable one, else the least recently seen one.
     pub fn add_known_peer(
         &mut self,
         peer: PeerId,
@@ -260,6 +275,22 @@ impl RoutingTable {
         }
 
         None
+    }
+
+    /// Get the least recently seen disconnected peer of the next `count` k-buckets that have one.
+    pub fn peers_to_revalidate(&mut self, count: usize) -> Vec<PeerId> {
+        let mut peers = Vec::with_capacity(count);
+
+        for _ in 0..NUM_BUCKETS {
+            if peers.len() == count {
+                break;
+            }
+
+            peers.extend(self.buckets[self.next_revalidated].peer_to_revalidate());
+            self.next_revalidated = (self.next_revalidated + 1) % NUM_BUCKETS;
+        }
+
+        peers
     }
 
     /// Get `limit` closest peers to `target` from the k-buckets.
@@ -589,6 +620,55 @@ mod tests {
             vec!["/ip6/::1/tcp/8888".parse().unwrap()],
             ConnectionType::CanConnect,
         ));
+    }
+
+    #[test]
+    fn failed_dial_marks_disconnected_peer_unreachable() {
+        let mut table = RoutingTable::new(Key::from(PeerId::random()));
+        let address: Multiaddr = "/ip6/::1/tcp/8888".parse().unwrap();
+        let disconnected = PeerId::random();
+        let connected = PeerId::random();
+
+        table.add_known_peer(
+            disconnected,
+            vec![address.clone()],
+            ConnectionType::NotConnected,
+        );
+        table.add_known_peer(connected, vec![address], ConnectionType::Connected);
+        table.on_dial_failure(Key::from(disconnected), &[]);
+        table.on_dial_failure(Key::from(connected), &[]);
+
+        let mut connection = |peer| match table.entry(Key::from(peer)) {
+            KBucketEntry::Occupied(entry) => entry.connection,
+            state => panic!("invalid state for `KBucketEntry`: {state:?}"),
+        };
+        assert_eq!(connection(disconnected), ConnectionType::CannotConnect);
+        assert_eq!(connection(connected), ConnectionType::Connected);
+    }
+
+    #[test]
+    fn revalidation_visits_buckets_in_turn() {
+        let mut rng = rand::thread_rng();
+        let own_key = Key::from(PeerId::random());
+        let mut table = RoutingTable::new(own_key.clone());
+
+        let mut insert = |table: &mut RoutingTable, bucket, connection| {
+            let (key, peer) = random_peer(&mut rng, own_key.clone(), bucket);
+            let mut node = KademliaPeer::new(peer, vec![], connection);
+            node.key = key.clone();
+            table.entry(key).insert(node);
+            peer
+        };
+
+        insert(&mut table, 250, ConnectionType::Connected);
+        let first = insert(&mut table, 250, ConnectionType::NotConnected);
+        insert(&mut table, 250, ConnectionType::NotConnected);
+        insert(&mut table, 251, ConnectionType::CannotConnect);
+        let second = insert(&mut table, 252, ConnectionType::NotConnected);
+        let third = insert(&mut table, 253, ConnectionType::NotConnected);
+
+        assert_eq!(table.peers_to_revalidate(2), vec![first, second]);
+        assert_eq!(table.peers_to_revalidate(2), vec![third, first]);
     }
 
     #[test]

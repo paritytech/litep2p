@@ -123,7 +123,11 @@ impl KBucket {
             return None;
         }
 
-        let probed = self.nodes.iter().find(|node| is_replaceable(node))?;
+        let probed = self
+            .nodes
+            .iter()
+            .find(|node| node.connection == ConnectionType::CannotConnect)
+            .or_else(|| self.nodes.iter().find(|node| is_replaceable(node)))?;
         let peer = probed.peer;
         self.pending = Some(Pending {
             peer: new,
@@ -192,6 +196,20 @@ impl KBucket {
             self.nodes.remove(index);
             self.nodes.push(peer);
         }
+    }
+
+    /// Least recently seen disconnected peer, unless the bucket is already probing one.
+    pub fn peer_to_revalidate(&mut self) -> Option<PeerId> {
+        self.replace_if_expired();
+
+        if self.pending.is_some() {
+            return None;
+        }
+
+        self.nodes
+            .iter()
+            .find(|node| node.connection == ConnectionType::NotConnected)
+            .map(|node| node.peer)
     }
 
     /// Get iterator over the k-bucket, sorting the k-bucket entries in increasing order
@@ -356,6 +374,38 @@ mod tests {
             bucket.entry(Key::from(PeerId::random())),
             KBucketEntry::NoSlot
         ));
+    }
+
+    #[test]
+    fn full_bucket_probes_unreachable_peer_first() {
+        let (mut bucket, peers) = full_bucket(ConnectionType::NotConnected);
+        bucket.nodes[5].connection = ConnectionType::CannotConnect;
+
+        let pending = PeerId::random();
+        let probed = bucket.entry(Key::from(pending)).insert(KademliaPeer::new(
+            pending,
+            vec![],
+            ConnectionType::Connected,
+        ));
+
+        assert_eq!(probed, Some(peers[5]));
+    }
+
+    #[test]
+    fn probing_bucket_is_not_revalidated() {
+        let (mut bucket, peers) = full_bucket(ConnectionType::NotConnected);
+        assert_eq!(bucket.peer_to_revalidate(), Some(peers[0]));
+
+        let pending = PeerId::random();
+        bucket.entry(Key::from(pending)).insert(KademliaPeer::new(
+            pending,
+            vec![],
+            ConnectionType::Connected,
+        ));
+        assert_eq!(bucket.peer_to_revalidate(), None);
+
+        bucket.pending.as_mut().unwrap().deadline = Instant::now();
+        assert_eq!(bucket.peer_to_revalidate(), Some(peers[1]));
     }
 
     #[test]
