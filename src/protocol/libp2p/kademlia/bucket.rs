@@ -117,6 +117,10 @@ impl KBucket {
         KBucketEntry::NoSlot
     }
 
+    pub fn get_mut<K: Clone>(&mut self, key: &Key<K>) -> Option<&mut Node> {
+        self.nodes.iter_mut().find(|node| node.key == *key)
+    }
+
     /// Get iterator over the k-bucket, sorting the k-bucket entries in increasing order
     /// by distance.
     pub fn closest_iter<K: Clone>(&self, target: &Key<K>) -> impl Iterator<Item = &Node> {

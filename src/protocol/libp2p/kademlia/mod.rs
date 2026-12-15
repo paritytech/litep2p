@@ -24,7 +24,6 @@ use crate::{
     error::{Error, ImmediateDialError, SubstreamError},
     protocol::{
         libp2p::kademlia::{
-            bucket::KBucketEntry,
             executor::{QueryContext, QueryExecutor, QueryResult},
             message::KademliaMessage,
             query::{QueryAction, QueryEngine},
@@ -355,8 +354,8 @@ impl Kademlia {
             });
         }
 
-        if let KBucketEntry::Occupied(entry) = self.routing_table.entry(Key::from(peer)) {
-            entry.connection = ConnectionType::NotConnected;
+        if let Some(node) = self.routing_table.get_mut(&Key::from(peer)) {
+            node.connection = ConnectionType::NotConnected;
         }
     }
 
@@ -1700,14 +1699,8 @@ mod tests {
         }
         assert!(futures::poll!(std::pin::pin!(kademlia.event_loop())).is_pending());
 
-        assert!(std::matches!(
-            kademlia.routing_table.entry(Key::from(referred)),
-            KBucketEntry::Vacant(_)
-        ));
-        assert!(std::matches!(
-            kademlia.routing_table.entry(Key::from(reported)),
-            KBucketEntry::Occupied(_)
-        ));
+        assert!(kademlia.routing_table.get_mut(&Key::from(referred)).is_none());
+        assert!(kademlia.routing_table.get_mut(&Key::from(reported)).is_some());
     }
 
     #[tokio::test]
@@ -1716,18 +1709,12 @@ mod tests {
         let peer = PeerId::random();
 
         kademlia.add_known_peer(peer);
-        assert!(std::matches!(
-            kademlia.routing_table.entry(Key::from(peer)),
-            KBucketEntry::Vacant(_)
-        ));
+        assert!(kademlia.routing_table.get_mut(&Key::from(peer)).is_none());
 
         let address = Multiaddr::from_str("/ip4/1.1.1.1/tcp/30333").unwrap();
         kademlia.service.add_known_address(&peer, std::iter::once(address));
         kademlia.add_known_peer(peer);
-        assert!(std::matches!(
-            kademlia.routing_table.entry(Key::from(peer)),
-            KBucketEntry::Occupied(_)
-        ));
+        assert!(kademlia.routing_table.get_mut(&Key::from(peer)).is_some());
     }
 
     #[tokio::test]
@@ -1821,14 +1808,8 @@ mod tests {
         kademlia.insert_proven_server(&proven);
 
         // only the responder was inserted into the routing table
-        assert!(std::matches!(
-            kademlia.routing_table.entry(Key::from(responder_peer)),
-            KBucketEntry::Occupied(_)
-        ));
-        assert!(std::matches!(
-            kademlia.routing_table.entry(Key::from(discovered_peer)),
-            KBucketEntry::Vacant(_)
-        ));
+        assert!(kademlia.routing_table.get_mut(&Key::from(responder_peer)).is_some());
+        assert!(kademlia.routing_table.get_mut(&Key::from(discovered_peer)).is_none());
 
         // the discovered peer is reported to the user, followed by the routing table update
         // of the proven responder
@@ -1892,10 +1873,7 @@ mod tests {
             .unwrap();
 
         // answering the `PUT_VALUE` proves the responder operates in server mode
-        assert!(std::matches!(
-            kademlia.routing_table.entry(Key::from(responder_peer)),
-            KBucketEntry::Occupied(_)
-        ));
+        assert!(kademlia.routing_table.get_mut(&Key::from(responder_peer)).is_some());
         match context.event_rx.try_recv() {
             Ok(KademliaEvent::RoutingTableUpdate { peers }) => {
                 assert_eq!(peers, vec![responder_peer]);

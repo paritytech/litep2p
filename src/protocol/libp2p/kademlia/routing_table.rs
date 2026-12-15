@@ -116,12 +116,19 @@ impl RoutingTable {
         self.buckets[index.get()].entry(key)
     }
 
+    /// Get the node of `key` without reserving a slot for it.
+    pub fn get_mut(&mut self, key: &Key<PeerId>) -> Option<&mut Node> {
+        let index = BucketIndex::new(&self.local_key.distance(key))?;
+
+        self.buckets[index.get()].get_mut(key)
+    }
+
     /// Set the connection of the peer to `Connected` if it exists in the routing table.
     pub fn on_connection_established(&mut self, key: Key<PeerId>) {
         tracing::trace!(target: LOG_TARGET, ?key, "on connection established");
 
-        if let KBucketEntry::Occupied(entry) = self.entry(key) {
-            entry.connection = ConnectionType::Connected;
+        if let Some(node) = self.get_mut(&key) {
+            node.connection = ConnectionType::Connected;
         }
     }
 
@@ -284,6 +291,27 @@ mod tests {
 
             prev = Some(target.distance(&peer.key));
         }
+    }
+
+    #[test]
+    fn unknown_peers_dont_take_bucket_slots() {
+        let own_key = Key::from(PeerId::random());
+        let mut table = RoutingTable::new(own_key.clone());
+        let mut farthest_bucket_peers = std::iter::repeat_with(PeerId::random).filter(|peer| {
+            BucketIndex::new(&own_key.distance(&Key::from(*peer))) == Some(BucketIndex(255))
+        });
+
+        for peer in farthest_bucket_peers.by_ref().take(20) {
+            table.on_connection_established(Key::from(peer));
+        }
+
+        let known: Vec<_> = farthest_bucket_peers.take(20).collect();
+        for peer in &known {
+            table.add_known_peer(*peer, ConnectionType::NotConnected);
+        }
+
+        let in_table = table.closest(&own_key).filter(|node| known.contains(&node.peer)).count();
+        assert_eq!(in_table, 20);
     }
 
     // generate random peer that falls in to specified k-bucket.
