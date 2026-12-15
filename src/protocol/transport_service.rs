@@ -581,7 +581,7 @@ impl TransportService {
 
     /// Add one or more addresses for `peer`.
     ///
-    /// The list is filtered for duplicates and unsupported transports.
+    /// The list is filtered for duplicates. Addresses of unsupported transports are not dialed.
     pub fn add_known_address(&mut self, peer: &PeerId, addresses: impl Iterator<Item = Multiaddr>) {
         let addresses: HashSet<Multiaddr> = addresses
             .map(|address| {

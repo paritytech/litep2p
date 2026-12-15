@@ -25,7 +25,7 @@ use crate::{
     executor::Executor,
     protocol::{InnerTransportEvent, ProtocolSet},
     transport::manager::{
-        address::AddressRecord,
+        address::{scores, AddressRecord},
         limits::DroppedOpenings,
         peer_state::StateDialResult,
         protocols::WeakProtocolRegistry,
@@ -141,17 +141,8 @@ impl TransportManagerHandle {
     pub fn supported_transport(&self, address: &Multiaddr) -> bool {
         let mut iter = address.iter();
 
-        match iter.next() {
-            Some(Protocol::Ip4(address)) =>
-                if address.is_unspecified() {
-                    return false;
-                },
-            Some(Protocol::Ip6(address)) =>
-                if address.is_unspecified() {
-                    return false;
-                },
-            Some(Protocol::Dns(_)) | Some(Protocol::Dns4(_)) | Some(Protocol::Dns6(_)) => {}
-            _ => return false,
+        if !is_host(iter.next()) {
+            return false;
         }
 
         match iter.next() {
@@ -243,7 +234,9 @@ impl TransportManagerHandle {
     ///
     /// If peer doesn't exist, it will be added to known peers.
     ///
-    /// Returns the number of added addresses after non-supported transports were filtered out.
+    /// Addresses of transports that can't be dialed are kept so protocols can share them.
+    ///
+    /// Returns the number of added addresses that can be dialed.
     pub fn add_known_address(
         &mut self,
         peer: &PeerId,
@@ -252,11 +245,7 @@ impl TransportManagerHandle {
         let mut peer_addresses = HashSet::new();
 
         for address in addresses {
-            // There is not supported transport configured that can dial this address.
-            if !self.supported_transport(&address) {
-                continue;
-            }
-            if self.is_local_address(&address) {
+            if !has_transport(&address) || self.is_local_address(&address) {
                 continue;
             }
 
@@ -282,7 +271,10 @@ impl TransportManagerHandle {
             }
         }
 
-        let num_added = peer_addresses.len();
+        let num_added = peer_addresses
+            .iter()
+            .filter(|address| self.supported_transport(address))
+            .count();
 
         tracing::trace!(
             target: LOG_TARGET,
@@ -291,14 +283,19 @@ impl TransportManagerHandle {
             "add known addresses",
         );
 
-        let mut peers = self.peers.write();
-        let entry = peers.entry(*peer).or_default();
+        let records: Vec<_> = peer_addresses
+            .into_iter()
+            .map(|address| {
+                let score = if self.supported_transport(&address) {
+                    0
+                } else {
+                    scores::UNDIALABLE_ADDRESS
+                };
+                AddressRecord::new(peer, address, score)
+            })
+            .collect();
 
-        // All addresses should be valid at this point, since the peer ID was either added or
-        // double checked.
-        entry
-            .addresses
-            .extend(peer_addresses.into_iter().filter_map(AddressRecord::from_multiaddr));
+        self.peers.write().entry(*peer).or_default().addresses.extend(records);
 
         num_added
     }
@@ -332,8 +329,7 @@ impl TransportManagerHandle {
                 StateDialResult::Ok => {}
             };
 
-            // Check if we have enough addresses to dial.
-            if addresses.is_empty() {
+            if !addresses.addresses.keys().any(|address| self.supported_transport(address)) {
                 return Err(ImmediateDialError::NoAddressAvailable);
             }
         }
@@ -402,6 +398,23 @@ impl TransportHandle {
         let connection_id = self.next_connection_id.fetch_add(1usize, Ordering::Relaxed);
 
         ConnectionId::from(connection_id)
+    }
+}
+
+/// Check if `address` names a host and a transport protocol, whether or not it can be dialed
+/// locally.
+fn has_transport(address: &Multiaddr) -> bool {
+    let mut iter = address.iter();
+
+    is_host(iter.next()) && std::matches!(iter.next(), Some(Protocol::Tcp(_) | Protocol::Udp(_)))
+}
+
+fn is_host(protocol: Option<Protocol>) -> bool {
+    match protocol {
+        Some(Protocol::Ip4(ip)) => !ip.is_unspecified(),
+        Some(Protocol::Ip6(ip)) => !ip.is_unspecified(),
+        Some(Protocol::Dns(_) | Protocol::Dns4(_) | Protocol::Dns6(_)) => true,
+        _ => false,
     }
 }
 
@@ -711,6 +724,121 @@ mod tests {
                 .into_iter()
             ) == 0usize
         );
+    }
+
+    #[test]
+    fn unsupported_addresses_kept_but_not_dialed() {
+        let (mut handle, _rx) = make_transport_manager_handle();
+        handle.supported_transport.insert(SupportedTransport::Tcp);
+
+        let peer = PeerId::random();
+        let address = Multiaddr::empty()
+            .with(Protocol::Ip4(std::net::Ipv4Addr::new(1, 1, 1, 1)))
+            .with(Protocol::Udp(8888))
+            .with(Protocol::WebRTCDirect)
+            .with(Protocol::P2p(peer.into()));
+
+        assert_eq!(
+            handle.add_known_address(&peer, std::iter::once(address.clone())),
+            0
+        );
+        assert!(handle
+            .peers
+            .read()
+            .get(&peer)
+            .unwrap()
+            .addresses
+            .addresses
+            .contains_key(&address));
+        assert_eq!(
+            handle.dial(&peer),
+            Err(ImmediateDialError::NoAddressAvailable)
+        );
+    }
+
+    #[test]
+    fn addresses_without_transport_not_kept() {
+        let (mut handle, _rx) = make_transport_manager_handle();
+        handle.supported_transport.insert(SupportedTransport::Tcp);
+
+        let peer = PeerId::random();
+        let addresses = [
+            "/p2p/{peer}",
+            "/ip4/1.1.1.1/p2p/{peer}",
+            "/dnsaddr/example.com/p2p/{peer}",
+            "/ip4/1.1.1.1",
+        ]
+        .map(|address| address.replace("{peer}", &peer.to_string()).parse().unwrap());
+
+        assert_eq!(handle.add_known_address(&peer, addresses.into_iter()), 0);
+        assert!(handle.addresses(&peer, usize::MAX).is_empty());
+    }
+
+    #[test]
+    fn unspecified_addresses_not_kept() {
+        let (mut handle, _rx) = make_transport_manager_handle();
+        handle.supported_transport.insert(SupportedTransport::Tcp);
+
+        let peer = PeerId::random();
+        let addresses = [
+            "/ip4/0.0.0.0/tcp/30333/p2p/{peer}",
+            "/ip6/::/tcp/30333/p2p/{peer}",
+            "/ip4/0.0.0.0/udp/30333/webrtc-direct/p2p/{peer}",
+            "/ip6/::/udp/30333/webrtc-direct/p2p/{peer}",
+        ]
+        .map(|address| address.replace("{peer}", &peer.to_string()).parse().unwrap());
+
+        assert_eq!(handle.add_known_address(&peer, addresses.into_iter()), 0);
+        assert!(handle.addresses(&peer, usize::MAX).is_empty());
+    }
+
+    #[test]
+    fn unsupported_addresses_dont_crowd_out_dialable_ones() {
+        let (mut handle, _rx) = make_transport_manager_handle();
+        handle.supported_transport.insert(SupportedTransport::Tcp);
+
+        let peer = PeerId::random();
+        let webrtc = (1..=100).map(|port| {
+            Multiaddr::empty()
+                .with(Protocol::Ip4(std::net::Ipv4Addr::new(1, 1, 1, 1)))
+                .with(Protocol::Udp(port))
+                .with(Protocol::WebRTCDirect)
+        });
+        handle.add_known_address(&peer, webrtc);
+
+        let tcp = Multiaddr::empty()
+            .with(Protocol::Ip4(std::net::Ipv4Addr::new(192, 168, 1, 1)))
+            .with(Protocol::Tcp(30333))
+            .with(Protocol::P2p(peer.into()));
+        assert_eq!(
+            handle.add_known_address(&peer, std::iter::once(tcp.clone())),
+            1
+        );
+
+        assert_eq!(handle.addresses(&peer, 1), vec![tcp]);
+        assert_eq!(handle.dial(&peer), Ok(()));
+    }
+
+    #[test]
+    fn unsupported_addresses_dont_evict_failed_dialable_one() {
+        let (mut handle, _rx) = make_transport_manager_handle();
+        handle.supported_transport.insert(SupportedTransport::Tcp);
+
+        let peer = PeerId::random();
+        let tcp: Multiaddr = format!("/ip4/1.1.1.1/tcp/30333/p2p/{peer}").parse().unwrap();
+        handle.add_known_address(&peer, std::iter::once(tcp.clone()));
+        let failed = AddressRecord::new(&peer, tcp.clone(), scores::CONNECTION_FAILURE);
+        handle.peers.write().get_mut(&peer).unwrap().addresses.insert(failed);
+
+        let webrtc = |ports: std::ops::Range<u16>| {
+            ports.map(|port| format!("/ip4/1.1.1.1/udp/{port}/webrtc-direct").parse().unwrap())
+        };
+        handle.add_known_address(&peer, webrtc(0..63));
+        assert_eq!(handle.dial(&peer), Ok(()));
+
+        handle.add_known_address(&peer, webrtc(63..64));
+        assert!(handle.addresses(&peer, usize::MAX).contains(&tcp));
+        assert_eq!(handle.dial(&peer), Ok(()));
     }
 
     #[tokio::test]
