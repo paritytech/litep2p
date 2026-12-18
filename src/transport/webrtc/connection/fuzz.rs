@@ -496,8 +496,46 @@ mod tests {
         ));
     }
 
+    /// A handle inserted for a channel that still has one must replace it, not panic: the
+    /// panic would not be caught by the guard around `str0m` calls.
+    #[tokio::test]
+    async fn second_handle_for_a_channel_replaces_the_first() {
+        use futures::FutureExt;
+        use tokio::io::AsyncReadExt;
+
+        let mut connection = FuzzConnection::new(protocols()).await.expect("scaffold to build");
+        let index = connection
+            .open_negotiated_channel(ProtocolName::from("/ipfs/ping/1.0.0"))
+            .expect("negotiated channel to install");
+        let (channel_id, _) = connection.channels[index];
+
+        let (mut second, handle) = WebRtcSubstream::new();
+        connection.connection.handles.insert(channel_id, handle);
+        assert_eq!(connection.connection.handles.handles.len(), 1);
+
+        // The channel now delivers to the second substream.
+        let frame = WebRtcMessage::encode(b"payload".to_vec(), None);
+        connection.inbound(index, frame).await.expect("frame to be handled");
+        let mut buffer = [0u8; 32];
+        let read = second
+            .read(&mut buffer)
+            .now_or_never()
+            .expect("payload to be ready")
+            .expect("read to succeed");
+        assert_eq!(&buffer[..read], b"payload");
+
+        // The first substream is reset.
+        let first = connection.substreams[index].as_mut().expect("substream to be held");
+        let error = first
+            .read(&mut buffer)
+            .now_or_never()
+            .expect("reset to be ready")
+            .expect_err("read to fail");
+        assert_eq!(error.kind(), std::io::ErrorKind::ConnectionReset);
+    }
+
     /// Polling the handle set must survive the `swap_remove` reordering a close triggers, without
-    /// tripping the `insert` assert or the `poll_next` index walk.
+    /// tripping the `poll_next` index walk.
     #[tokio::test]
     async fn polling_handles_survives_removal() {
         let mut connection = FuzzConnection::new(protocols()).await.expect("scaffold to build");
