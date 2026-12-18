@@ -205,9 +205,20 @@ impl OpeningWebRtcConnection {
     }
 
     /// Absolute opening deadline.
-    #[cfg(test)]
     pub fn deadline(&self) -> Instant {
         self.opening.deadline
+    }
+
+    /// Whether the DTLS handshake has completed.
+    ///
+    /// Until then nothing shows that the remote address is real: the peer picks the ICE
+    /// credentials itself, so a sender that never sees a reply can still start an opening.
+    /// It cannot complete DTLS, as that depends on values chosen by the local node.
+    pub fn dtls_connected(&self) -> bool {
+        matches!(
+            self.state,
+            State::Opened { .. } | State::HandshakeSent { .. } | State::Validating { .. }
+        )
     }
 
     /// Access the `Rtc` object.
