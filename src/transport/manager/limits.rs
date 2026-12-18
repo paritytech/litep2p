@@ -87,51 +87,74 @@ pub(crate) type DroppedOpenings = ReportLimiter<{ DROPPED_OPENINGS_REPORT_INTERV
 impl DroppedOpenings {
     /// Whether any drop was recorded.
     pub(crate) fn has_drops(&self) -> bool {
-        self.last_report.is_some()
+        self.interval_start.is_some()
     }
 }
 
-/// Rate-limits reports of events to one per `INTERVAL_SECS`.
+/// Rate-limits reports of events to the first `BURST` of an interval.
+///
+/// An interval starts with an event and lasts `INTERVAL_SECS`. It ends early once `QUIET_SECS`
+/// pass without an event, so that events far apart are all reported.
 #[derive(Debug)]
-pub(crate) struct ReportLimiter<const INTERVAL_SECS: u64> {
-    /// Events since the last report.
+pub(crate) struct ReportLimiter<
+    const INTERVAL_SECS: u64,
+    const BURST: usize = 1,
+    const QUIET_SECS: u64 = INTERVAL_SECS,
+> {
+    /// Events in the current interval.
     count: usize,
-    /// Time of the last report.
-    last_report: Option<Instant>,
+    /// Time of the first event of the current interval.
+    interval_start: Option<Instant>,
+    /// Time of the last event.
+    last_event: Option<Instant>,
 }
 
-impl<const INTERVAL_SECS: u64> ReportLimiter<INTERVAL_SECS> {
+impl<const INTERVAL_SECS: u64, const BURST: usize, const QUIET_SECS: u64>
+    ReportLimiter<INTERVAL_SECS, BURST, QUIET_SECS>
+{
     /// Create new [`ReportLimiter`].
     pub(crate) const fn new() -> Self {
         Self {
             count: 0,
-            last_report: None,
+            interval_start: None,
+            last_event: None,
         }
     }
 
     /// Record an event.
     ///
     /// Returns the number of events since the last report if a report is due: on the first
-    /// event, then at most once per interval.
+    /// `BURST` events of an interval.
     pub(crate) fn record(&mut self) -> Option<usize> {
         self.record_at(Instant::now())
     }
 
     fn record_at(&mut self, now: Instant) -> Option<usize> {
-        self.count += 1;
+        let within = |since: Option<Instant>, secs| {
+            since.is_some_and(|since| {
+                now.saturating_duration_since(since) < Duration::from_secs(secs)
+            })
+        };
+        let same_interval =
+            within(self.interval_start, INTERVAL_SECS) && within(self.last_event, QUIET_SECS);
+        self.last_event = Some(now);
 
-        if self.last_report.is_some_and(|last_report| {
-            now.saturating_duration_since(last_report) < Duration::from_secs(INTERVAL_SECS)
-        }) {
-            return None;
+        if same_interval {
+            self.count += 1;
+            return (self.count <= BURST).then_some(1);
         }
 
-        self.last_report = Some(now);
-        Some(std::mem::take(&mut self.count))
+        // The first event of an interval also reports the events past the burst of the last one.
+        let unreported = self.count.saturating_sub(BURST);
+        self.interval_start = Some(now);
+        self.count = 1;
+        Some(unreported + 1)
     }
 }
 
-impl<const INTERVAL_SECS: u64> Default for ReportLimiter<INTERVAL_SECS> {
+impl<const INTERVAL_SECS: u64, const BURST: usize, const QUIET_SECS: u64> Default
+    for ReportLimiter<INTERVAL_SECS, BURST, QUIET_SECS>
+{
     fn default() -> Self {
         Self::new()
     }
@@ -281,6 +304,74 @@ mod tests {
             dropped.record_at(start + DROPPED_OPENINGS_REPORT_INTERVAL),
             None
         );
+    }
+
+    #[test]
+    fn report_limiter_reports_a_burst_per_interval() {
+        let mut limiter = ReportLimiter::<60, 3>::new();
+        let start = Instant::now();
+        let interval = Duration::from_secs(60);
+
+        // The first events of an interval are reported one by one.
+        assert_eq!(limiter.record_at(start), Some(1));
+        assert_eq!(limiter.record_at(start), Some(1));
+        assert_eq!(limiter.record_at(start + interval / 2), Some(1));
+        assert_eq!(limiter.record_at(start + interval / 2), None);
+        assert_eq!(
+            limiter.record_at(start + interval - Duration::from_nanos(1)),
+            None
+        );
+
+        // The next interval starts with the events the previous one did not report.
+        assert_eq!(limiter.record_at(start + interval), Some(3));
+        assert_eq!(limiter.record_at(start + interval), Some(1));
+        assert_eq!(limiter.record_at(start + interval), Some(1));
+        assert_eq!(limiter.record_at(start + interval), None);
+    }
+
+    #[test]
+    fn report_limiter_restarts_after_a_quiet_gap() {
+        let mut limiter = ReportLimiter::<60, 3, 1>::new();
+        let start = Instant::now();
+        let quiet = Duration::from_secs(1);
+
+        for _ in 0..3 {
+            assert_eq!(limiter.record_at(start), Some(1));
+        }
+        assert_eq!(limiter.record_at(start), None);
+
+        // An event that follows the last one closely belongs to the same interval.
+        let close = start + quiet - Duration::from_nanos(1);
+        assert_eq!(limiter.record_at(close), None);
+
+        // An event after a quiet gap starts a new one, also before the interval is over.
+        assert_eq!(limiter.record_at(close + quiet), Some(3));
+        assert_eq!(limiter.record_at(close + quiet), Some(1));
+        assert_eq!(limiter.record_at(close + quiet), Some(1));
+        assert_eq!(limiter.record_at(close + quiet), None);
+
+        // Events far apart are all reported.
+        let later = close + quiet * 2;
+        assert_eq!(limiter.record_at(later), Some(2));
+        for gap in 1..=10 {
+            assert_eq!(limiter.record_at(later + quiet * gap), Some(1));
+        }
+    }
+
+    #[test]
+    fn report_limiter_measures_the_quiet_gap_between_events() {
+        let mut limiter = ReportLimiter::<60, 3, 1>::new();
+        let start = Instant::now();
+        let step = Duration::from_millis(600);
+
+        // Events that are not reported count as events: a steady stream has no quiet gap,
+        // however long it lasts.
+        for event in 0..3 {
+            assert_eq!(limiter.record_at(start + step * event), Some(1));
+        }
+        for event in 3..10 {
+            assert_eq!(limiter.record_at(start + step * event), None);
+        }
     }
 
     #[test]
