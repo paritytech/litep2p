@@ -24,7 +24,7 @@ use crate::{
     error::Error,
     transport::{
         common::{opening_deadline, InboundOpening},
-        manager::TransportHandle,
+        manager::{limits::ReportLimiter, TransportHandle},
         webrtc::{
             config::Config,
             connection::WebRtcConnection,
@@ -127,6 +127,42 @@ const MAX_UDP_PAYLOAD_SIZE: usize = 2000;
 /// Bound receive work so that timers run under sustained traffic.
 const MAX_SOCKET_READS_PER_POLL: usize = 64;
 
+/// Interval over which reports of one kind of datagram that could not be handled are limited,
+/// in seconds.
+const DATAGRAM_REPORT_INTERVAL_SECS: u64 = 60;
+
+/// Number of datagrams of one kind reported per interval.
+const DATAGRAM_REPORT_BURST: usize = 10;
+
+/// Time without a datagram of one kind that ends its interval early, in seconds.
+///
+/// Datagrams this far apart are not a flood and are all reported. It also bounds what a sender
+/// who pauses between bursts can cause: [`DATAGRAM_REPORT_BURST`] reports per pause.
+const DATAGRAM_REPORT_QUIET_SECS: u64 = 1;
+
+/// Rate-limits reports of one kind of datagram that could not be handled.
+type DatagramReport =
+    ReportLimiter<DATAGRAM_REPORT_INTERVAL_SECS, DATAGRAM_REPORT_BURST, DATAGRAM_REPORT_QUIET_SECS>;
+
+/// Rate-limits reports of datagrams that could not be handled.
+///
+/// Each of these is caused by a single datagram, which anyone may send. A report carries the
+/// details of the datagram that triggered it and the number of datagrams since the last one.
+#[derive(Debug, Default)]
+struct DatagramReports {
+    /// Datagrams dropped because the queue of their connection was full.
+    queue_full: DatagramReport,
+
+    /// Datagrams an opening connection failed to handle.
+    opening_failed: DatagramReport,
+
+    /// Datagrams other than STUN from a source that has no connection.
+    no_connection: DatagramReport,
+
+    /// STUN datagrams without a `local:remote` username from a source that has no connection.
+    bad_username: DatagramReport,
+}
+
 /// Connection context.
 struct ConnectionContext {
     /// Remote peer ID.
@@ -209,6 +245,9 @@ pub(crate) struct WebRtcTransport {
 
     /// Read buffer.
     read_buffer: Vec<u8>,
+
+    /// Reports of datagrams that could not be handled.
+    reports: DatagramReports,
 }
 
 impl WebRtcTransport {
@@ -433,13 +472,23 @@ impl WebRtcTransport {
             match tx.try_send(buffer) {
                 Ok(_) => return Ok(false),
                 Err(TrySendError::Full(_)) => {
-                    tracing::warn!(
-                        target: LOG_TARGET,
-                        ?addrs,
-                        ?peer,
-                        ?connection_id,
-                        "channel full, dropping datagram",
-                    );
+                    match self.reports.queue_full.record() {
+                        Some(dropped) => tracing::warn!(
+                            target: LOG_TARGET,
+                            ?addrs,
+                            ?peer,
+                            ?connection_id,
+                            dropped,
+                            "channel full, dropping datagram",
+                        ),
+                        None => tracing::trace!(
+                            target: LOG_TARGET,
+                            ?addrs,
+                            ?peer,
+                            ?connection_id,
+                            "channel full, dropping datagram",
+                        ),
+                    }
 
                     return Ok(false);
                 }
@@ -476,23 +525,40 @@ impl WebRtcTransport {
             );
 
             if let Err(error) = opening_conn.on_input(contents) {
-                tracing::error!(
-                    target: LOG_TARGET,
-                    ?error,
-                    ?addrs,
-                    "failed to handle inbound datagram"
-                );
+                match self.reports.opening_failed.record() {
+                    Some(failed) => tracing::error!(
+                        target: LOG_TARGET,
+                        ?error,
+                        ?addrs,
+                        failed,
+                        "failed to handle inbound datagram"
+                    ),
+                    None => tracing::trace!(
+                        target: LOG_TARGET,
+                        ?error,
+                        ?addrs,
+                        "failed to handle inbound datagram"
+                    ),
+                }
             }
             return Ok(true);
         }
 
         // No existing connection - this should be a STUN packet to create a new connection
         if !is_stun_packet(&buffer) {
-            tracing::warn!(
-                target: LOG_TARGET,
-                ?addrs,
-                "received non-stun packet without existing connection, ignoring"
-            );
+            match self.reports.no_connection.record() {
+                Some(ignored) => tracing::warn!(
+                    target: LOG_TARGET,
+                    ?addrs,
+                    ignored,
+                    "received non-stun packet without existing connection, ignoring"
+                ),
+                None => tracing::trace!(
+                    target: LOG_TARGET,
+                    ?addrs,
+                    "received non-stun packet without existing connection, ignoring"
+                ),
+            }
             return Ok(false);
         }
 
@@ -514,11 +580,19 @@ impl WebRtcTransport {
         let stun_message = catch_panic(|| str0m::ice::StunMessage::parse(&buffer))?
             .map_err(|_| Error::InvalidData)?;
         let Some((ufrag, pass)) = stun_message.split_username() else {
-            tracing::warn!(
-                target: LOG_TARGET,
-                ?addrs,
-                "failed to split username/password",
-            );
+            match self.reports.bad_username.record() {
+                Some(rejected) => tracing::warn!(
+                    target: LOG_TARGET,
+                    ?addrs,
+                    rejected,
+                    "failed to split username/password",
+                ),
+                None => tracing::trace!(
+                    target: LOG_TARGET,
+                    ?addrs,
+                    "failed to split username/password",
+                ),
+            }
             return Err(Error::InvalidData);
         };
 
@@ -601,6 +675,7 @@ impl TransportBuilder for WebRtcTransport {
                 datagram_buffer_size: config.datagram_buffer_size,
                 connection_open_timeout: config.connection_open_timeout,
                 read_buffer,
+                reports: DatagramReports::default(),
             },
             listen_multi_addresses,
         ))
