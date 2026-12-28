@@ -342,6 +342,36 @@ impl WebRtcTransport {
         Some(connection)
     }
 
+    /// Remove the oldest opening that hasn't completed DTLS, freeing its capacity.
+    ///
+    /// The remote address of an opening is unverified until DTLS completes, so datagrams
+    /// with spoofed source addresses can take all the capacity. Such an opening makes room
+    /// for a new one. Openings past DTLS are never removed.
+    ///
+    /// Returns `false` if there is no opening that can be removed.
+    fn evict_oldest_unverified_opening(&mut self) -> bool {
+        // All openings have the same timeout, so the earliest deadline is the oldest opening.
+        let oldest = self
+            .opening
+            .iter()
+            .filter(|(_, connection)| !connection.dtls_connected())
+            .min_by_key(|(_, connection)| connection.deadline())
+            .map(|(addrs, _)| *addrs);
+
+        let Some(oldest) = oldest else {
+            return false;
+        };
+
+        tracing::trace!(
+            target: LOG_TARGET,
+            addrs = ?oldest,
+            "removing the oldest unverified opening to make room for a new one",
+        );
+        self.remove_opening(&oldest);
+
+        true
+    }
+
     /// Pop the next event, dropping establishments of expired openings.
     ///
     /// Other expired openings are removed by their timers, capped to the deadline.
@@ -497,7 +527,13 @@ impl WebRtcTransport {
         }
 
         // Reserve capacity before decoding, so that datagrams dropped at capacity stay cheap.
-        let Some(permit) = self.context.try_acquire_inbound_permit() else {
+        // At capacity an unverified opening makes room, and the datagram is only dropped
+        // when there is none.
+        let mut permit = self.context.try_acquire_inbound_permit();
+        if permit.is_none() && self.evict_oldest_unverified_opening() {
+            permit = self.context.try_acquire_inbound_permit();
+        }
+        let Some(permit) = permit else {
             if let Some(dropped) = self.context.dropped_openings.record() {
                 tracing::debug!(
                     target: LOG_TARGET,
@@ -1243,17 +1279,28 @@ mod tests {
             .on_socket_input(addrs, &socket, stun_request("user:password"))
             .unwrap());
 
+        // At capacity, a new source takes the place of the unverified opening.
         let another = AddressPair {
             remote: "127.0.0.1:40001".parse().unwrap(),
             ..addrs
         };
-        assert!(!transport
+        assert!(transport
             .on_socket_input(another, &socket, stun_request("user:password"))
             .unwrap());
+        assert!(!transport.opening.contains_key(&addrs));
+        let connection_id = *transport.opening[&another].connection_id();
+
+        // Traffic of the existing opening is routed to it and removes nothing.
         assert!(transport
-            .on_socket_input(addrs, &socket, stun_request("user:password"))
+            .on_socket_input(another, &socket, stun_request("user:password"))
             .unwrap());
         assert_eq!(transport.opening.len(), 1);
+        assert_eq!(*transport.opening[&another].connection_id(), connection_id);
+        assert_eq!(
+            transport.context.pending_incoming_connections.available_permits(),
+            0
+        );
+        assert!(transport.context.dropped_openings.has_drops());
     }
 
     #[tokio::test]
@@ -1273,13 +1320,204 @@ mod tests {
             remote: "127.0.0.2:40000".parse().unwrap(),
             ..addrs
         };
-        assert!(!transport
+        // The oldest opening makes room, whatever its IP address.
+        assert!(transport
             .on_socket_input(third, &socket, stun_request("user:password"))
             .unwrap());
+        assert!(!transport.opening.contains_key(&addrs));
+        assert!(transport.opening.contains_key(&another));
+        assert!(transport.opening.contains_key(&third));
         let capacity = transport.context.pending_incoming_connections.clone();
         assert_eq!(capacity.available_permits(), 0);
         drop(transport);
         assert_eq!(capacity.available_permits(), 2);
+    }
+
+    #[tokio::test]
+    async fn full_pool_evicts_the_oldest_unconnected_opening() {
+        const LIMIT: usize = 4;
+
+        let (mut transport, socket, addrs) = opening_transport(LIMIT).await;
+        let waker = noop_waker();
+        let mut cx = Context::from_waker(&waker);
+        let sources: Vec<_> = (0..=LIMIT as u16)
+            .map(|index| AddressPair {
+                remote: SocketAddr::from(([127, 0, 0, 1], 40000 + index)),
+                ..addrs
+            })
+            .collect();
+
+        for source in &sources[..LIMIT] {
+            assert!(transport
+                .on_socket_input(*source, &socket, stun_request("user:password"))
+                .unwrap());
+            transport.process_connection(source, &mut cx);
+            assert!(!transport.opening[source].dtls_connected());
+        }
+        assert_eq!(transport.opening.len(), LIMIT);
+        assert_eq!(transport.timeouts.len(), LIMIT);
+        assert_eq!(
+            transport.context.pending_incoming_connections.available_permits(),
+            0
+        );
+
+        let newest = &sources[LIMIT];
+        assert!(transport
+            .on_socket_input(*newest, &socket, stun_request("user:password"))
+            .unwrap());
+        transport.process_connection(newest, &mut cx);
+
+        // The oldest opening is gone with all its state, the others are untouched.
+        assert!(!transport.opening.contains_key(&sources[0]));
+        assert!(!transport.timeouts.contains_key(&sources[0]));
+        for source in &sources[1..] {
+            assert!(transport.opening.contains_key(source));
+            assert!(transport.timeouts.contains_key(source));
+        }
+        assert_eq!(transport.opening.len(), LIMIT);
+        assert_eq!(
+            transport.context.pending_incoming_connections.available_permits(),
+            0
+        );
+        assert!(!transport.context.dropped_openings.has_drops());
+    }
+
+    /// Open a connection with a `str0m` client and drive it until the transport has
+    /// completed the DTLS handshake with it.
+    async fn dtls_connected_opening(
+        transport: &mut WebRtcTransport,
+        server: SocketAddr,
+    ) -> AddressPair {
+        use str0m::{net::Receive, Input, Output};
+
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let local = socket.local_addr().unwrap();
+
+        // libp2p peers use one string as ufrag and password, on both sides.
+        let creds = IceCreds {
+            ufrag: "libp2p+webrtc+v1/test".to_string(),
+            pass: "libp2p+webrtc+v1/test".to_string(),
+        };
+        let mut client = str0m::Rtc::builder()
+            .set_dtls_cert(DtlsCertificate::new().unwrap().into())
+            .set_fingerprint_verification(false)
+            .build(Instant::now());
+        client.add_local_candidate(Candidate::host(local, Str0mProtocol::Udp).unwrap());
+        client.add_remote_candidate(Candidate::host(server, Str0mProtocol::Udp).unwrap());
+        client.direct_api().set_remote_fingerprint(REMOTE_FINGERPRINT.parse().unwrap());
+        client.direct_api().set_remote_ice_credentials(creds.clone());
+        client.direct_api().set_local_ice_credentials(creds);
+        client.direct_api().set_ice_controlling(true);
+        client.direct_api().start_dtls(true).unwrap();
+
+        let handshake = async {
+            let mut buffer = vec![0u8; MAX_UDP_PAYLOAD_SIZE];
+
+            loop {
+                let connected =
+                    transport.opening.iter().find(|(_, connection)| connection.dtls_connected());
+                if let Some((addrs, _)) = connected {
+                    return *addrs;
+                }
+
+                let timeout = loop {
+                    match client.poll_output().unwrap() {
+                        Output::Transmit(transmit) => {
+                            socket.send_to(&transmit.contents, transmit.destination).await.unwrap();
+                        }
+                        Output::Timeout(timeout) => break timeout,
+                        Output::Event(_) => {}
+                    }
+                };
+                let timeout = timeout
+                    .saturating_duration_since(Instant::now())
+                    .min(Duration::from_millis(100));
+
+                tokio::select! {
+                    _ = transport.next() => panic!("the connection must not be reported yet"),
+                    result = socket.recv_from(&mut buffer) => {
+                        let (len, source) = result.unwrap();
+                        let receive = Receive {
+                            proto: Str0mProtocol::Udp,
+                            source,
+                            destination: local,
+                            contents: buffer[..len].try_into().unwrap(),
+                        };
+                        client.handle_input(Input::Receive(Instant::now(), receive)).unwrap();
+                    }
+                    _ = tokio::time::sleep(timeout) => {
+                        client.handle_input(Input::Timeout(Instant::now())).unwrap();
+                    }
+                }
+            }
+        };
+
+        tokio::time::timeout(Duration::from_secs(10), handshake)
+            .await
+            .expect("DTLS handshake to complete")
+    }
+
+    #[tokio::test]
+    async fn dtls_connected_opening_is_not_evicted() {
+        let (mut transport, server) = transport_with_limit(2).await;
+        let connected = dtls_connected_opening(&mut transport, server).await;
+        let socket = transport.opening[&connected].socket().clone();
+        let connection_id = *transport.opening[&connected].connection_id();
+
+        // The connected opening is the oldest one.
+        let unconnected = AddressPair {
+            remote: "127.0.0.1:40000".parse().unwrap(),
+            ..connected
+        };
+        assert!(transport
+            .on_socket_input(unconnected, &socket, stun_request("user:password"))
+            .unwrap());
+        assert!(!transport.opening[&unconnected].dtls_connected());
+        assert!(
+            transport.opening[&connected].deadline() < transport.opening[&unconnected].deadline()
+        );
+
+        let another = AddressPair {
+            remote: "127.0.0.1:40001".parse().unwrap(),
+            ..connected
+        };
+        assert!(transport
+            .on_socket_input(another, &socket, stun_request("user:password"))
+            .unwrap());
+        assert!(!transport.opening.contains_key(&unconnected));
+        assert!(transport.opening.contains_key(&another));
+        assert_eq!(
+            *transport.opening[&connected].connection_id(),
+            connection_id
+        );
+        assert!(transport.opening[&connected].dtls_connected());
+        assert!(!transport.context.dropped_openings.has_drops());
+    }
+
+    #[tokio::test]
+    async fn new_opening_is_dropped_when_all_openings_are_dtls_connected() {
+        let (mut transport, server) = transport_with_limit(1).await;
+        let connected = dtls_connected_opening(&mut transport, server).await;
+        let socket = transport.opening[&connected].socket().clone();
+        let connection_id = *transport.opening[&connected].connection_id();
+
+        let another = AddressPair {
+            remote: "127.0.0.1:40000".parse().unwrap(),
+            ..connected
+        };
+        assert!(!transport
+            .on_socket_input(another, &socket, stun_request("user:password"))
+            .unwrap());
+        assert!(transport.context.dropped_openings.has_drops());
+        assert_eq!(transport.opening.len(), 1);
+        assert_eq!(
+            *transport.opening[&connected].connection_id(),
+            connection_id
+        );
+        assert_eq!(
+            transport.context.pending_incoming_connections.available_permits(),
+            0
+        );
     }
 
     /// A STUN-shaped datagram of `len` bytes, carrying the magic cookie.
