@@ -43,7 +43,10 @@ use crate::{
 use bytes::{Bytes, BytesMut};
 use futures::StreamExt;
 use multiaddr::Multiaddr;
-use tokio::sync::mpsc::{error::TrySendError, Receiver, Sender};
+use tokio::{
+    sync::mpsc::{error::TrySendError, Receiver, Sender},
+    time::MissedTickBehavior,
+};
 
 use std::{
     collections::HashMap,
@@ -67,6 +70,12 @@ const LOG_TARGET: &str = "litep2p::ipfs::kademlia";
 
 /// Parallelism factor, `α`.
 const PARALLELISM_FACTOR: usize = 3;
+
+/// How often disconnected routing table peers are dialed to check that they are still reachable.
+const REVALIDATION_INTERVAL: Duration = Duration::from_secs(60);
+
+/// Number of k-buckets whose least recently seen disconnected peer is dialed each round.
+const REVALIDATED_BUCKETS: usize = 4;
 
 mod bucket;
 mod config;
@@ -235,22 +244,42 @@ impl Kademlia {
         addresses: Vec<Multiaddr>,
         connection: ConnectionType,
     ) {
-        let Some(probed) = self.routing_table.add_known_peer(peer, addresses, connection) else {
-            return;
-        };
+        if let Some(probed) = self.routing_table.add_known_peer(peer, addresses, connection) {
+            self.probe(probed);
+        }
+    }
 
-        match self.service.dial(&probed) {
+    fn connection_type(&self, peer: &PeerId) -> ConnectionType {
+        if self.service.is_connected(peer) {
+            ConnectionType::Connected
+        } else {
+            ConnectionType::NotConnected
+        }
+    }
+
+    /// Dial a routing table peer to check that it is still reachable.
+    fn probe(&mut self, peer: PeerId) {
+        match self.service.dial(&peer) {
             Ok(()) => {}
+            Err(ImmediateDialError::AlreadyConnected) if self.service.is_connected(&peer) => {
+                self.routing_table.on_connected(Key::from(peer));
+            }
             Err(ImmediateDialError::AlreadyConnected) => {
-                self.routing_table.on_seen(Key::from(probed));
+                self.routing_table.on_seen(Key::from(peer));
             }
             Err(ImmediateDialError::NoAddressAvailable) => {
-                self.routing_table.on_dial_failure(Key::from(probed), &[]);
+                self.routing_table.on_dial_failure(Key::from(peer), &[]);
             }
             Err(error) => {
-                tracing::debug!(target: LOG_TARGET, ?probed, ?error, "failed to probe peer");
-                self.routing_table.cancel_probe(Key::from(probed));
+                tracing::debug!(target: LOG_TARGET, ?peer, ?error, "failed to probe peer");
+                self.routing_table.cancel_probe(Key::from(peer));
             }
+        }
+    }
+
+    fn revalidate(&mut self) {
+        for peer in self.routing_table.peers_to_revalidate(REVALIDATED_BUCKETS) {
+            self.probe(peer);
         }
     }
 
@@ -302,17 +331,27 @@ impl Kademlia {
 
     /// Disconnect peer from `Kademlia`.
     ///
-    /// Peer is disconnected either because the substream was detected closed
-    /// or because the connection was closed.
+    /// Peer is disconnected either because it failed `query` or because the connection was closed.
+    /// While the connection is open only `query` fails; the peer's other pending actions resolve
+    /// on their own.
     ///
-    /// The peer is kept in the routing table but its connection state is set
-    /// as `NotConnected`, meaning it can be evicted from a k-bucket if another
-    /// peer that shares the bucket connects.
+    /// The peer is kept in the routing table but its connection state is set as `NotConnected`
+    /// once the connection is closed, or `CannotConnect` if it failed `query`, meaning it can be
+    /// evicted from a k-bucket if it fails a probe when another peer that shares the bucket
+    /// connects.
     async fn disconnect_peer(&mut self, peer: PeerId, query: Option<QueryId>) {
         tracing::trace!(target: LOG_TARGET, ?peer, ?query, "disconnect peer");
 
         if let Some(query) = query {
             self.engine.register_peer_failure(query, peer);
+
+            if let KBucketEntry::Occupied(entry) = self.routing_table.entry(Key::from(peer)) {
+                entry.connection = ConnectionType::CannotConnect;
+            }
+        }
+
+        if self.service.is_connected(&peer) {
+            return;
         }
 
         // Apart from the failing query, we need to fail all other pending queries for the peer
@@ -332,7 +371,9 @@ impl Kademlia {
         }
 
         if let KBucketEntry::Occupied(entry) = self.routing_table.entry(Key::from(peer)) {
-            entry.connection = ConnectionType::NotConnected;
+            if entry.connection == ConnectionType::Connected {
+                entry.connection = ConnectionType::NotConnected;
+            }
         }
     }
 
@@ -430,10 +471,6 @@ impl Kademlia {
             return;
         }
 
-        // Ensure peer entry exists to treat peer as [`ConnectionType::Connected`].
-        // when inserting into the routing table.
-        self.peers.entry(peer).or_default();
-
         self.executor.read_message(peer, None, substream);
     }
 
@@ -473,9 +510,7 @@ impl Kademlia {
         self.add_known_peer(
             proven.peer,
             proven.addresses(),
-            self.peers
-                .get(&proven.peer)
-                .map_or(ConnectionType::NotConnected, |_| ConnectionType::Connected),
+            self.connection_type(&proven.peer),
         );
     }
 
@@ -1122,6 +1157,12 @@ impl Kademlia {
     async fn event_loop(&mut self) -> crate::Result<()> {
         tracing::debug!(target: LOG_TARGET, "starting kademlia event loop");
 
+        let mut revalidation = tokio::time::interval_at(
+            tokio::time::Instant::now() + REVALIDATION_INTERVAL,
+            REVALIDATION_INTERVAL,
+        );
+        revalidation.set_missed_tick_behavior(MissedTickBehavior::Delay);
+
         loop {
             // poll `QueryEngine` for next actions.
             while let Some(action) = self.engine.next_action() {
@@ -1452,12 +1493,7 @@ impl Kademlia {
                             self.add_known_peer(
                                 peer,
                                 addresses.clone(),
-                                self.peers
-                                    .get(&peer)
-                                    .map_or(
-                                        ConnectionType::NotConnected,
-                                        |_| ConnectionType::Connected,
-                                    ),
+                                self.connection_type(&peer),
                             );
                             self.service.add_known_address(&peer, addresses.into_iter());
 
@@ -1503,7 +1539,8 @@ impl Kademlia {
                         );
                     }
                     None => {}
-                }
+                },
+                _ = revalidation.tick() => self.revalidate(),
             }
         }
     }
@@ -1809,7 +1846,6 @@ mod tests {
 
         kademlia.on_inbound_substream(peer, substream).await;
 
-        assert!(kademlia.peers.contains_key(&peer));
         assert!(!kademlia.executor.is_empty());
     }
 
@@ -2206,7 +2242,7 @@ mod tests {
         kademlia.on_substream_open_failure(substream, error).await;
 
         assert!(kademlia.pending_substreams.is_empty());
-        assert!(!kademlia.peers.contains_key(&peer));
+        assert!(kademlia.peers[&peer].pending_actions.is_empty());
         match kademlia.engine.next_action() {
             Some(QueryAction::QueryFailed { query: failed }) => assert_eq!(failed, query),
             action => panic!("unexpected action: {action:?}"),
@@ -2458,8 +2494,8 @@ mod tests {
             panic!("expected `OpenSubstream`");
         };
 
-        // E.g. the remote reset an inbound substream while ours is still opening.
-        kademlia.disconnect_peer(peer, None).await;
+        // E.g. another of our substreams to the peer failed while this one is still opening.
+        kademlia.disconnect_peer(peer, Some(QueryId(0))).await;
         match kademlia.engine.next_action() {
             Some(QueryAction::QueryFailed { query }) => assert_eq!(query, QueryId(0)),
             action => panic!("unexpected action: {action:?}"),
@@ -2494,6 +2530,190 @@ mod tests {
             kademlia.pending_substreams,
             HashMap::from([(substream_id, peer)])
         );
+    }
+
+    #[tokio::test]
+    async fn inbound_request_failure_keeps_pending_actions() {
+        let (mut kademlia, context, _manager) = make_kademlia();
+        let peer = PeerId::random();
+        let address = Multiaddr::from_str("/ip4/1.1.1.1/tcp/30333").unwrap();
+
+        let (connection_tx, mut connection_rx) = channel(64);
+        let connection_id = ConnectionId::from(0usize);
+        context
+            .transport_tx
+            .send(InnerTransportEvent::ConnectionEstablished {
+                peer,
+                connection: connection_id,
+                endpoint: Endpoint::dialer(address.clone(), connection_id),
+                sender: ConnectionHandle::new(connection_id, connection_tx),
+            })
+            .await
+            .unwrap();
+        let Some(TransportEvent::ConnectionEstablished { peer, endpoint }) =
+            kademlia.service.next().await
+        else {
+            panic!("expected `ConnectionEstablished`");
+        };
+        kademlia.on_connection_established(peer, endpoint);
+
+        kademlia
+            .on_query_action(QueryAction::PutRecordToFoundNodes {
+                query: QueryId(0),
+                record: Record::new(RecordKey::from(vec![1, 2, 3]), vec![4, 5, 6]),
+                peers: vec![KademliaPeer::new(
+                    peer,
+                    vec![address],
+                    ConnectionType::Connected,
+                )],
+                quorum: Quorum::All,
+            })
+            .await
+            .unwrap();
+        let Ok(ProtocolCommand::OpenSubstream { substream_id, .. }) = connection_rx.try_recv()
+        else {
+            panic!("expected `OpenSubstream`");
+        };
+
+        kademlia.disconnect_peer(peer, None).await;
+        if let Some(action) = kademlia.engine.next_action() {
+            panic!("unexpected action: {action:?}");
+        }
+        assert!(kademlia.peers[&peer].pending_actions.contains_key(&substream_id));
+        assert_eq!(
+            kademlia.pending_substreams,
+            HashMap::from([(substream_id, peer)])
+        );
+
+        context
+            .transport_tx
+            .send(InnerTransportEvent::ConnectionClosed {
+                peer,
+                connection: connection_id,
+            })
+            .await
+            .unwrap();
+        let Some(TransportEvent::SubstreamOpenFailure { substream, error }) =
+            kademlia.service.next().await
+        else {
+            panic!("expected `SubstreamOpenFailure`");
+        };
+        kademlia.on_substream_open_failure(substream, error).await;
+        let Some(TransportEvent::ConnectionClosed { peer }) = kademlia.service.next().await else {
+            panic!("expected `ConnectionClosed`");
+        };
+        kademlia.disconnect_peer(peer, None).await;
+        match kademlia.engine.next_action() {
+            Some(QueryAction::QueryFailed { query }) => assert_eq!(query, QueryId(0)),
+            action => panic!("unexpected action: {action:?}"),
+        }
+        assert!(!kademlia.peers.contains_key(&peer));
+        assert!(kademlia.pending_substreams.is_empty());
+    }
+
+    #[tokio::test]
+    async fn query_failure_on_open_connection_keeps_other_pending_actions() {
+        let (mut kademlia, context, _manager) = make_kademlia();
+        let peer = PeerId::random();
+        let address = Multiaddr::from_str("/ip4/1.1.1.1/tcp/30333").unwrap();
+
+        let (connection_tx, mut connection_rx) = channel(64);
+        let connection_id = ConnectionId::from(0usize);
+        context
+            .transport_tx
+            .send(InnerTransportEvent::ConnectionEstablished {
+                peer,
+                connection: connection_id,
+                endpoint: Endpoint::dialer(address.clone(), connection_id),
+                sender: ConnectionHandle::new(connection_id, connection_tx),
+            })
+            .await
+            .unwrap();
+        let Some(TransportEvent::ConnectionEstablished { peer, endpoint }) =
+            kademlia.service.next().await
+        else {
+            panic!("expected `ConnectionEstablished`");
+        };
+        kademlia.on_connection_established(peer, endpoint);
+
+        let put_record = |query| QueryAction::PutRecordToFoundNodes {
+            query,
+            record: Record::new(RecordKey::from(vec![1, 2, 3]), vec![4, 5, 6]),
+            peers: vec![KademliaPeer::new(
+                peer,
+                vec![address.clone()],
+                ConnectionType::Connected,
+            )],
+            quorum: Quorum::All,
+        };
+
+        kademlia.on_query_action(put_record(QueryId(0))).await.unwrap();
+        kademlia.on_query_action(put_record(QueryId(1))).await.unwrap();
+        let Ok(ProtocolCommand::OpenSubstream {
+            substream_id: failed,
+            ..
+        }) = connection_rx.try_recv()
+        else {
+            panic!("expected `OpenSubstream`");
+        };
+        let Ok(ProtocolCommand::OpenSubstream { substream_id, .. }) = connection_rx.try_recv()
+        else {
+            panic!("expected `OpenSubstream`");
+        };
+
+        context
+            .transport_tx
+            .send(InnerTransportEvent::SubstreamOpenFailure {
+                substream: failed,
+                error: SubstreamError::NegotiationError(NegotiationError::MultistreamSelectError(
+                    MultistreamNegotiationError::Failed,
+                )),
+            })
+            .await
+            .unwrap();
+        let Some(TransportEvent::SubstreamOpenFailure { substream, error }) =
+            kademlia.service.next().await
+        else {
+            panic!("expected `SubstreamOpenFailure`");
+        };
+        kademlia.on_substream_open_failure(substream, error).await;
+        match kademlia.engine.next_action() {
+            Some(QueryAction::QueryFailed { query }) => assert_eq!(query, QueryId(0)),
+            action => panic!("unexpected action: {action:?}"),
+        }
+        if let Some(action) = kademlia.engine.next_action() {
+            panic!("unexpected action: {action:?}");
+        }
+        assert!(kademlia.peers[&peer].pending_actions.contains_key(&substream_id));
+        assert_eq!(
+            kademlia.pending_substreams,
+            HashMap::from([(substream_id, peer)])
+        );
+
+        context
+            .transport_tx
+            .send(InnerTransportEvent::ConnectionClosed {
+                peer,
+                connection: connection_id,
+            })
+            .await
+            .unwrap();
+        let Some(TransportEvent::SubstreamOpenFailure { substream, error }) =
+            kademlia.service.next().await
+        else {
+            panic!("expected `SubstreamOpenFailure`");
+        };
+        kademlia.on_substream_open_failure(substream, error).await;
+        let Some(TransportEvent::ConnectionClosed { peer }) = kademlia.service.next().await else {
+            panic!("expected `ConnectionClosed`");
+        };
+        kademlia.disconnect_peer(peer, None).await;
+        match kademlia.engine.next_action() {
+            Some(QueryAction::QueryFailed { query }) => assert_eq!(query, QueryId(1)),
+            action => panic!("unexpected action: {action:?}"),
+        }
+        assert!(!kademlia.peers.contains_key(&peer));
+        assert!(kademlia.pending_substreams.is_empty());
     }
 
     #[tokio::test]
@@ -2607,6 +2827,56 @@ mod tests {
         }
     }
 
+    fn connection(kademlia: &mut Kademlia, peer: PeerId) -> ConnectionType {
+        match kademlia.routing_table.entry(Key::from(peer)) {
+            KBucketEntry::Occupied(entry) => entry.connection,
+            state => panic!("invalid state for `KBucketEntry`: {state:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn peer_failing_query_stays_unreachable_after_disconnect() {
+        let (mut kademlia, _context, _manager) = make_kademlia();
+        let address = Multiaddr::from_str("/ip4/1.1.1.1/tcp/30333").unwrap();
+        let failed = PeerId::random();
+        let closed = PeerId::random();
+
+        kademlia.add_known_peer(failed, vec![address.clone()], ConnectionType::Connected);
+        kademlia.add_known_peer(closed, vec![address], ConnectionType::Connected);
+
+        kademlia.disconnect_peer(failed, Some(QueryId(0))).await;
+        assert_eq!(
+            connection(&mut kademlia, failed),
+            ConnectionType::CannotConnect
+        );
+
+        kademlia.disconnect_peer(failed, None).await;
+        kademlia.disconnect_peer(closed, None).await;
+        assert_eq!(
+            connection(&mut kademlia, failed),
+            ConnectionType::CannotConnect
+        );
+        assert_eq!(
+            connection(&mut kademlia, closed),
+            ConnectionType::NotConnected
+        );
+    }
+
+    #[tokio::test]
+    async fn revalidation_marks_undialable_peer_unreachable() {
+        let (mut kademlia, _context, _manager) = make_kademlia();
+        let address = Multiaddr::from_str("/ip4/1.1.1.1/tcp/30333").unwrap();
+        let peer = PeerId::random();
+
+        kademlia.add_known_peer(peer, vec![address], ConnectionType::NotConnected);
+        kademlia.revalidate();
+
+        assert_eq!(
+            connection(&mut kademlia, peer),
+            ConnectionType::CannotConnect
+        );
+    }
+
     fn peers_in_last_bucket(kademlia: &Kademlia, count: usize) -> Vec<PeerId> {
         std::iter::repeat_with(PeerId::random)
             .filter(|peer| kademlia.local_key.distance(&Key::from(*peer)).ilog2() == Some(255))
@@ -2684,9 +2954,9 @@ mod tests {
         assert!(!in_routing_table(&mut kademlia, peers[20]));
     }
 
-    #[tokio::test]
-    async fn probed_peer_connected_only_in_manager_stays_disconnected() {
-        let (mut kademlia, mut manager, probed) = loop {
+    /// The manager is connected to a peer in the last k-bucket that Kademlia doesn't know about.
+    async fn make_kademlia_with_connected_peer() -> (Kademlia, TransportManager, PeerId) {
+        let (kademlia, mut manager, connected) = loop {
             let peer = PeerId::random();
             let mut transport = DummyTransport::new();
             transport.inject_event(crate::transport::TransportEvent::ConnectionEstablished {
@@ -2702,6 +2972,18 @@ mod tests {
                 break (kademlia, manager, peer);
             }
         };
+
+        assert!(std::matches!(
+            manager.next().await,
+            Some(crate::transport::TransportEvent::ConnectionEstablished { .. })
+        ));
+
+        (kademlia, manager, connected)
+    }
+
+    #[tokio::test]
+    async fn probed_peer_connected_only_in_manager_stays_disconnected() {
+        let (mut kademlia, _manager, probed) = make_kademlia_with_connected_peer().await;
         let address = Multiaddr::from_str("/ip4/1.1.1.1/tcp/30333").unwrap();
         let peers = peers_in_last_bucket(&kademlia, 21);
 
@@ -2709,12 +2991,6 @@ mod tests {
         for peer in &peers[..19] {
             kademlia.add_known_peer(*peer, vec![address.clone()], ConnectionType::NotConnected);
         }
-
-        // The manager still counts a connection whose close Kademlia has already processed.
-        assert!(std::matches!(
-            manager.next().await,
-            Some(crate::transport::TransportEvent::ConnectionEstablished { .. })
-        ));
 
         kademlia.add_known_peer(
             peers[19],
@@ -2728,10 +3004,144 @@ mod tests {
         assert!(!in_routing_table(&mut kademlia, peers[0]));
         assert!(in_routing_table(&mut kademlia, peers[20]));
 
-        match kademlia.routing_table.entry(Key::from(probed)) {
-            KBucketEntry::Occupied(entry) =>
-                assert_eq!(entry.connection, ConnectionType::NotConnected),
-            state => panic!("invalid state for `KBucketEntry`: {state:?}"),
+        assert_eq!(
+            connection(&mut kademlia, probed),
+            ConnectionType::NotConnected
+        );
+    }
+
+    #[tokio::test]
+    async fn connected_peer_failing_query_does_not_absorb_probes() {
+        let (mut kademlia, _manager, connected) = make_kademlia_with_connected_peer().await;
+        let address = Multiaddr::from_str("/ip4/1.1.1.1/tcp/30333").unwrap();
+        let peers = peers_in_last_bucket(&kademlia, 21);
+
+        kademlia.add_known_peer(connected, vec![address.clone()], ConnectionType::Connected);
+        for peer in &peers[..19] {
+            kademlia.add_known_peer(*peer, vec![address.clone()], ConnectionType::NotConnected);
+        }
+        kademlia.disconnect_peer(connected, Some(QueryId(0))).await;
+
+        kademlia.add_known_peer(
+            peers[19],
+            vec![address.clone()],
+            ConnectionType::NotConnected,
+        );
+        assert!(!in_routing_table(&mut kademlia, peers[19]));
+
+        kademlia.add_known_peer(peers[20], vec![address], ConnectionType::NotConnected);
+        assert!(in_routing_table(&mut kademlia, connected));
+        assert!(!in_routing_table(&mut kademlia, peers[0]));
+        assert!(in_routing_table(&mut kademlia, peers[20]));
+    }
+
+    #[tokio::test]
+    async fn substream_failure_keeps_connected_peer_connected() {
+        let (mut kademlia, context, _manager) = make_kademlia();
+        let address = Multiaddr::from_str("/ip4/1.1.1.1/tcp/30333").unwrap();
+        let peer = PeerId::random();
+        let (connection_tx, _connection_rx) = channel(64);
+        let connection_id = ConnectionId::from(0usize);
+
+        kademlia.add_known_peer(peer, vec![address], ConnectionType::NotConnected);
+        kademlia.service.on_existing_connection(
+            peer,
+            Endpoint::listener(Multiaddr::empty(), connection_id),
+            ConnectionHandle::new(connection_id, connection_tx),
+        );
+        let Some(TransportEvent::ConnectionEstablished { peer, endpoint }) =
+            kademlia.service.next().await
+        else {
+            panic!("expected `ConnectionEstablished`");
+        };
+        kademlia.on_connection_established(peer, endpoint);
+
+        kademlia.disconnect_peer(peer, None).await;
+        assert_eq!(connection(&mut kademlia, peer), ConnectionType::Connected);
+
+        context
+            .transport_tx
+            .send(InnerTransportEvent::ConnectionClosed {
+                peer,
+                connection: connection_id,
+            })
+            .await
+            .unwrap();
+        let Some(TransportEvent::ConnectionClosed { peer }) = kademlia.service.next().await else {
+            panic!("expected `ConnectionClosed`");
+        };
+        kademlia.disconnect_peer(peer, None).await;
+        assert_eq!(
+            connection(&mut kademlia, peer),
+            ConnectionType::NotConnected
+        );
+    }
+
+    #[tokio::test]
+    async fn probed_peer_connected_to_kademlia_is_marked_connected() {
+        let (mut kademlia, _manager, connected) = make_kademlia_with_connected_peer().await;
+        let address = Multiaddr::from_str("/ip4/1.1.1.1/tcp/30333").unwrap();
+        let peers = peers_in_last_bucket(&kademlia, 20);
+        let (connection_tx, _connection_rx) = channel(64);
+        let connection_id = ConnectionId::from(0usize);
+
+        kademlia.service.on_existing_connection(
+            connected,
+            Endpoint::listener(Multiaddr::empty(), connection_id),
+            ConnectionHandle::new(connection_id, connection_tx),
+        );
+        kademlia.add_known_peer(connected, vec![address.clone()], ConnectionType::Connected);
+        for peer in &peers[..19] {
+            kademlia.add_known_peer(*peer, vec![address.clone()], ConnectionType::NotConnected);
+        }
+        kademlia.disconnect_peer(connected, Some(QueryId(0))).await;
+
+        kademlia.add_known_peer(peers[19], vec![address], ConnectionType::NotConnected);
+        assert!(!in_routing_table(&mut kademlia, peers[19]));
+        assert_eq!(
+            connection(&mut kademlia, connected),
+            ConnectionType::Connected
+        );
+    }
+
+    #[tokio::test]
+    async fn connected_peer_added_to_routing_table_stays_connected() {
+        let (mut kademlia, context, _manager) = make_kademlia();
+        let address = Multiaddr::from_str("/ip4/1.1.1.1/tcp/30333").unwrap();
+        let known = PeerId::random();
+        let unknown = PeerId::random();
+
+        kademlia.add_known_peer(known, vec![address.clone()], ConnectionType::NotConnected);
+
+        for (index, peer) in [known, unknown].into_iter().enumerate() {
+            let (connection_tx, _connection_rx) = channel(64);
+            let connection_id = ConnectionId::from(index);
+            context
+                .transport_tx
+                .send(InnerTransportEvent::ConnectionEstablished {
+                    peer,
+                    connection: connection_id,
+                    endpoint: Endpoint::listener(address.clone(), connection_id),
+                    sender: ConnectionHandle::new(connection_id, connection_tx),
+                })
+                .await
+                .unwrap();
+            let Some(TransportEvent::ConnectionEstablished { peer, endpoint }) =
+                kademlia.service.next().await
+            else {
+                panic!("expected `ConnectionEstablished`");
+            };
+            kademlia.on_connection_established(peer, endpoint);
+        }
+        assert_eq!(connection(&mut kademlia, known), ConnectionType::Connected);
+
+        for peer in [known, unknown] {
+            kademlia.insert_proven_server(&KademliaPeer::new(
+                peer,
+                vec![address.clone()],
+                ConnectionType::NotConnected,
+            ));
+            assert_eq!(connection(&mut kademlia, peer), ConnectionType::Connected);
         }
     }
 }

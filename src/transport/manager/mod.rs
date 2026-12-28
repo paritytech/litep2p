@@ -739,7 +739,8 @@ impl TransportManager {
     /// Handle dial failure.
     ///
     /// The main purpose of this function is to advance the internal `PeerState`.
-    fn on_dial_failure(&mut self, connection_id: ConnectionId) -> crate::Result<()> {
+    /// Returns `true` if the peer is still connected.
+    fn on_dial_failure(&mut self, connection_id: ConnectionId) -> crate::Result<bool> {
         tracing::trace!(target: LOG_TARGET, ?connection_id, "on dial failure");
 
         let peer = self.pending_connections.remove(&connection_id).ok_or_else(|| {
@@ -774,7 +775,7 @@ impl TransportManager {
             );
         }
 
-        Ok(())
+        Ok(std::matches!(context.state, PeerState::Connected { .. }))
     }
 
     fn on_pending_incoming_connection(&mut self) -> crate::Result<()> {
@@ -1195,8 +1196,11 @@ impl TransportManager {
                             // while taking into account the error type.
                             self.update_address_on_dial_failure(address.clone(), &error);
 
-                            if let Ok(()) = self.on_dial_failure(connection_id) {
+                            if let Ok(connected) = self.on_dial_failure(connection_id) {
                                 match address.iter().last() {
+                                    // Protocols learn about the peer from its open connection, and
+                                    // its `ConnectionEstablished` may still be queued behind this.
+                                    _ if connected => {}
                                     Some(Protocol::P2p(hash)) => match PeerId::from_multihash(hash) {
                                         Ok(peer) => {
                                             let protocols = self.protocols.senders();
@@ -2275,6 +2279,64 @@ mod tests {
             }
             state => panic!("invalid state: {state:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn dial_failure_of_connected_peer_not_reported_to_protocols() {
+        use crate::protocol::TransportEvent as ProtocolEvent;
+        use futures::FutureExt;
+
+        let mut manager = TransportManagerBuilder::new().build();
+        let mut service = manager
+            .register_protocol(
+                ProtocolName::from("/proto/1"),
+                Vec::new(),
+                ProtocolCodec::UnsignedVarint(None),
+                KEEP_ALIVE_TIMEOUT,
+                SubstreamKeepAlive::Yes,
+                InboundProtocol::Deny,
+            )
+            .unwrap();
+        let _handle = manager.transport_handle(Arc::new(DefaultExecutor {}));
+
+        let peer = PeerId::random();
+        let (dial_address, dial_id) = setup_dial_addr(peer, 0);
+        let (connect_address, inbound_id) = setup_dial_addr(peer, 1);
+        // The dummy transport doesn't report accepted connections to protocols, so the protocol
+        // is where it would be while the `ConnectionEstablished` of the inbound connection is
+        // still queued.
+        let mut transport = DummyTransport::new();
+        transport.inject_event(TransportEvent::ConnectionEstablished {
+            peer,
+            endpoint: Endpoint::listener(connect_address, inbound_id),
+        });
+        transport.inject_event(TransportEvent::DialFailure {
+            connection_id: dial_id,
+            address: dial_address.clone(),
+            error: DialError::Timeout,
+        });
+        manager.register_transport(SupportedTransport::Tcp, Box::new(transport));
+        manager.dial_address(dial_address).await.unwrap();
+
+        let mut dial_failed = false;
+        for _ in 0..2 {
+            dial_failed |= std::matches!(
+                manager.next().await,
+                Some(TransportEvent::DialFailure { connection_id, .. }) if connection_id == dial_id
+            );
+        }
+        assert!(dial_failed);
+        assert!(std::matches!(
+            manager.peers.read().get(&peer).unwrap().state,
+            PeerState::Connected {
+                secondary: None,
+                ..
+            }
+        ));
+        assert!(!std::matches!(
+            service.next().now_or_never().flatten(),
+            Some(ProtocolEvent::DialFailure { .. })
+        ));
     }
 
     // local node tried to dial a node and it failed but in the mean
