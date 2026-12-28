@@ -23,7 +23,7 @@ use crate::{
     protocol::libp2p::kademlia::{
         handle::{
             IncomingRecordValidationMode, KademliaCommand, KademliaEvent, KademliaHandle,
-            RoutingTableUpdateMode,
+            RemoteAddressMode, RoutingTableUpdateMode,
         },
         store::MemoryStoreConfig,
     },
@@ -87,17 +87,26 @@ pub struct Config {
     /// Replication factor.
     pub(super) replication_factor: usize,
 
+    /// Maximum size of a message.
+    pub(super) max_message_size: usize,
+
     /// Known peers.
     pub(super) known_peers: HashMap<PeerId, Vec<Multiaddr>>,
 
     /// Routing table update mode.
     pub(super) update_mode: RoutingTableUpdateMode,
 
+    /// Operating mode.
+    pub(crate) mode: KademliaMode,
+
     /// Incoming records validation mode.
     pub(super) validation_mode: IncomingRecordValidationMode,
 
     /// Default record TTL.
     pub(super) record_ttl: Duration,
+
+    /// Whether to accept non-global addresses from remote peers.
+    pub(super) remote_address_mode: RemoteAddressMode,
 
     /// Provider record TTL.
     pub(super) memory_store_config: MemoryStoreConfig,
@@ -112,14 +121,26 @@ pub struct Config {
     pub(super) next_query_id: Arc<AtomicUsize>,
 }
 
+/// Kademlia operating mode.
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub enum KademliaMode {
+    /// Don't answer inbound requests and don't advertise the protocol via identify.
+    Client,
+
+    /// Answer inbound requests and participate fully in the DHT.
+    Server,
+}
+
 impl Config {
     fn new(
         replication_factor: usize,
         known_peers: HashMap<PeerId, Vec<Multiaddr>>,
         mut protocol_names: Vec<ProtocolName>,
         update_mode: RoutingTableUpdateMode,
+        mode: KademliaMode,
         validation_mode: IncomingRecordValidationMode,
         record_ttl: Duration,
+        remote_address_mode: RemoteAddressMode,
         memory_store_config: MemoryStoreConfig,
         max_message_size: usize,
     ) -> (Self, KademliaHandle) {
@@ -136,11 +157,14 @@ impl Config {
             Config {
                 protocol_names,
                 update_mode,
+                mode,
                 validation_mode,
                 record_ttl,
+                remote_address_mode,
                 memory_store_config,
                 codec: ProtocolCodec::UnsignedVarint(Some(max_message_size)),
                 replication_factor,
+                max_message_size,
                 known_peers,
                 cmd_rx,
                 event_tx,
@@ -157,8 +181,10 @@ impl Config {
             HashMap::new(),
             Vec::new(),
             RoutingTableUpdateMode::Automatic,
+            KademliaMode::Server,
             IncomingRecordValidationMode::Automatic,
             DEFAULT_TTL,
+            RemoteAddressMode::All,
             Default::default(),
             DEFAULT_MAX_MESSAGE_SIZE,
         )
@@ -174,6 +200,9 @@ pub struct ConfigBuilder {
     /// Routing table update mode.
     pub(super) update_mode: RoutingTableUpdateMode,
 
+    /// Operating mode.
+    pub(super) mode: KademliaMode,
+
     /// Incoming records validation mode.
     pub(super) validation_mode: IncomingRecordValidationMode,
 
@@ -185,6 +214,9 @@ pub struct ConfigBuilder {
 
     /// Default TTL for the records.
     pub(super) record_ttl: Duration,
+
+    /// Whether to accept non-global addresses from remote peers.
+    pub(super) remote_address_mode: RemoteAddressMode,
 
     /// Memory store configuration.
     pub(super) memory_store_config: MemoryStoreConfig,
@@ -207,8 +239,10 @@ impl ConfigBuilder {
             known_peers: HashMap::new(),
             protocol_names: Vec::new(),
             update_mode: RoutingTableUpdateMode::Automatic,
+            mode: KademliaMode::Server,
             validation_mode: IncomingRecordValidationMode::Automatic,
             record_ttl: DEFAULT_TTL,
+            remote_address_mode: RemoteAddressMode::All,
             memory_store_config: Default::default(),
             max_message_size: DEFAULT_MAX_MESSAGE_SIZE,
         }
@@ -229,6 +263,17 @@ impl ConfigBuilder {
     /// Set routing table update mode.
     pub fn with_routing_table_update_mode(mut self, mode: RoutingTableUpdateMode) -> Self {
         self.update_mode = mode;
+        self
+    }
+
+    /// Sets the operating mode.
+    ///
+    /// By default, litep2p operates in server mode.
+    ///
+    /// Light clients, or nodes that need to query DHT information without
+    /// participating in DHT routing, should use client mode.
+    pub fn with_mode(mut self, mode: KademliaMode) -> Self {
+        self.mode = mode;
         self
     }
 
@@ -263,6 +308,14 @@ impl ConfigBuilder {
         self
     }
 
+    /// Set whether non-global addresses received from remote peers are accepted.
+    ///
+    /// If unspecified, all addresses are accepted ([`RemoteAddressMode::All`]).
+    pub fn with_remote_address_mode(mut self, mode: RemoteAddressMode) -> Self {
+        self.remote_address_mode = mode;
+        self
+    }
+
     /// Set maximum number of records in the memory store.
     ///
     /// If unspecified, the default maximum number of records is 1024.
@@ -280,6 +333,9 @@ impl ConfigBuilder {
     }
 
     /// Set maximum number of provider keys in the memory store.
+    ///
+    /// The limit applies separately to the provider keys of remote peers and to the keys this
+    /// node provides itself, so up to twice this many keys can be held in total.
     ///
     /// If unspecified, the default maximum number of provider keys is 1024.
     pub fn with_max_provider_keys(mut self, max_provider_keys: usize) -> Self {
@@ -335,8 +391,10 @@ impl ConfigBuilder {
             self.known_peers,
             self.protocol_names,
             self.update_mode,
+            self.mode,
             self.validation_mode,
             self.record_ttl,
+            self.remote_address_mode,
             self.memory_store_config,
             self.max_message_size,
         )

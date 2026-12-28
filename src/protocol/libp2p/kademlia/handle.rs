@@ -76,6 +76,20 @@ pub enum IncomingRecordValidationMode {
     Automatic,
 }
 
+/// Which addresses received from remote peers are accepted.
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub enum RemoteAddressMode {
+    /// Accept all addresses.
+    All,
+
+    /// Drop non-global IP addresses of peers and providers received from remote peers. Closer
+    /// peers left without addresses are not used as query candidates. DNS addresses are kept.
+    ///
+    /// Locally supplied addresses (known peers, [`KademliaHandle::add_known_peer()`], addresses
+    /// of connections we dialed) are not affected.
+    GlobalOnly,
+}
+
 /// Kademlia commands.
 #[derive(Debug)]
 #[cfg_attr(feature = "fuzz", derive(serde::Serialize, serde::Deserialize))]
@@ -193,13 +207,23 @@ pub enum KademliaEvent {
 
     /// Routing table update.
     ///
-    /// Kademlia has discovered one or more peers that should be added to the routing table.
-    /// If [`RoutingTableUpdateMode`] is `Automatic`, user can ignore this event unless some
-    /// upper-level protocols has user for this information.
+    /// A peer answered one of our queries, proving it operates in server mode, and should be
+    /// added to the routing table. If [`RoutingTableUpdateMode`] is `Automatic`, user can ignore
+    /// this event unless some upper-level protocols has user for this information.
     ///
     /// If the mode was set to `Manual`, user should call [`KademliaHandle::add_known_peer()`]
     /// in order to add the peers to routing table.
     RoutingTableUpdate {
+        /// Peers proven to operate in server mode.
+        peers: Vec<PeerId>,
+    },
+
+    /// Peers discovered in a query response.
+    ///
+    /// Discovered peers are not added to the routing table because they haven't proven they
+    /// operate in server mode. Their addresses are known to litep2p, so upper-level protocols
+    /// can still make use of them.
+    PeersDiscovered {
         /// Discovered peers.
         peers: Vec<PeerId>,
     },
@@ -492,6 +516,19 @@ impl KademliaHandle {
     /// Used in combination with [`IncomingRecordValidationMode::Manual`].
     pub fn try_store_record(&mut self, record: Record) -> Result<(), ()> {
         self.cmd_tx.try_send(KademliaCommand::StoreRecord { record }).map_err(|_| ())
+    }
+
+    /// Stop the instance and wait until it has exited and released its protocol names.
+    pub async fn shutdown(self) {
+        let Self {
+            cmd_tx,
+            mut event_rx,
+            ..
+        } = self;
+        drop(cmd_tx);
+
+        // the instance drops its event sender after unregistering its protocol names
+        while event_rx.recv().await.is_some() {}
     }
 
     #[cfg(feature = "fuzz")]

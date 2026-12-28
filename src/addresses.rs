@@ -18,8 +18,9 @@
 // FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 // DEALINGS IN THE SOFTWARE.
 
-use std::{collections::HashSet, sync::Arc};
+use std::sync::Arc;
 
+use indexmap::IndexSet;
 use multiaddr::{Multiaddr, Protocol};
 use parking_lot::RwLock;
 
@@ -37,9 +38,12 @@ use crate::PeerId;
 ///   connection with the local node.
 ///
 /// - Users must ensure that the addresses are reachable from the network.
+///
+/// - Remote peers keep only a bounded number of addresses, in the order they were added, so the
+///   most reliable addresses should be added first.
 #[derive(Debug, Clone)]
 pub struct PublicAddresses {
-    pub(crate) inner: Arc<RwLock<HashSet<Multiaddr>>>,
+    pub(crate) inner: Arc<RwLock<IndexSet<Multiaddr>>>,
     local_peer_id: PeerId,
 }
 
@@ -47,7 +51,7 @@ impl PublicAddresses {
     /// Creates new [`PublicAddresses`] from the given peer ID.
     pub(crate) fn new(local_peer_id: PeerId) -> Self {
         Self {
-            inner: Arc::new(RwLock::new(HashSet::new())),
+            inner: Arc::new(RwLock::new(IndexSet::new())),
             local_peer_id,
         }
     }
@@ -67,10 +71,10 @@ impl PublicAddresses {
     ///
     /// The provided address must contain the local peer ID.
     pub fn remove_address(&self, address: &Multiaddr) -> bool {
-        self.inner.write().remove(address)
+        self.inner.write().shift_remove(address)
     }
 
-    /// Returns a vector of the available listen addresses.
+    /// Returns the public addresses in the order they were added.
     pub fn get_addresses(&self) -> Vec<Multiaddr> {
         self.inner.read().iter().cloned().collect()
     }
@@ -155,5 +159,23 @@ mod tests {
         assert_eq!(addresses.len(), 2);
         assert!(addresses.contains(&address1.with(Protocol::P2p(peer_id.into()))));
         assert!(addresses.contains(&address2.with(Protocol::P2p(peer_id.into()))));
+    }
+
+    #[test]
+    fn get_addresses_in_insertion_order() {
+        let peer_id = PeerId::random();
+        let addresses = PublicAddresses::new(peer_id);
+        let mut expected: Vec<Multiaddr> = (1..=100)
+            .map(|port| format!("/ip4/1.1.1.1/tcp/{port}/p2p/{peer_id}").parse().unwrap())
+            .collect();
+
+        for address in &expected {
+            addresses.add_address(address.clone()).unwrap();
+        }
+        assert!(addresses.remove_address(&expected[10]));
+        expected.remove(10);
+        assert!(!addresses.add_address(expected[0].clone()).unwrap());
+
+        assert_eq!(addresses.get_addresses(), expected);
     }
 }

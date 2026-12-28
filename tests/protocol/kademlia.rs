@@ -24,12 +24,18 @@ use futures::StreamExt;
 use litep2p::{
     config::ConfigBuilder,
     crypto::ed25519::Keypair,
-    protocol::libp2p::kademlia::{
-        ConfigBuilder as KademliaConfigBuilder, ContentProvider, IncomingRecordValidationMode,
-        KademliaEvent, PeerRecord, Quorum, Record, RecordKey,
+    protocol::libp2p::{
+        identify::{Config as IdentifyConfig, IdentifyEvent},
+        kademlia::{
+            ConfigBuilder as KademliaConfigBuilder, ContentProvider, IncomingRecordValidationMode,
+            KademliaEvent, KademliaMode, PeerRecord, Quorum, Record, RecordKey,
+        },
     },
     transport::tcp::config::Config as TcpConfig,
-    types::multiaddr::{Multiaddr, Protocol},
+    types::{
+        multiaddr::{Multiaddr, Protocol},
+        protocol::ProtocolName,
+    },
     Litep2p, PeerId,
 };
 
@@ -736,7 +742,8 @@ async fn provider_retrieved_by_remote_node() {
 
 #[tokio::test]
 async fn provider_added_to_remote_node() {
-    let (kad_config1, mut kad_handle1) = KademliaConfigBuilder::new().build();
+    let (kad_config1, mut kad_handle1) =
+        KademliaConfigBuilder::new().with_max_provider_keys(1).build();
     let (kad_config2, mut kad_handle2) = KademliaConfigBuilder::new().build();
 
     let config1 = ConfigBuilder::new()
@@ -819,4 +826,627 @@ async fn provider_added_to_remote_node() {
             }
         }
     }
+
+    // The second key exceeds the local provider key limit.
+    let key2 = RecordKey::new(&vec![4, 5, 6]);
+    let query2 = kad_handle1.start_providing(key2.clone(), Quorum::All).await;
+
+    loop {
+        tokio::select! {
+            _ = tokio::time::sleep(tokio::time::Duration::from_secs(10)) => {
+                panic!("the second key was not rejected in 10 secs")
+            }
+            _ = litep2p1.next_event() => {}
+            _ = litep2p2.next_event() => {}
+            event = kad_handle1.next() => {
+                match event {
+                    Some(KademliaEvent::QueryFailed { query_id }) => {
+                        assert_eq!(query_id, query2);
+                        break
+                    }
+                    Some(KademliaEvent::AddProviderSuccess { provided_key, .. }) => {
+                        panic!("provided {provided_key:?} over the provider key limit")
+                    }
+                    _ => {}
+                }
+            }
+            event = kad_handle2.next() => {
+                if let Some(KademliaEvent::IncomingProvider { provided_key, .. }) = event {
+                    assert_ne!(provided_key, key2, "the rejected key was announced anyway");
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn client_does_not_answer_queries() {
+    // node1 runs in client mode, node2 in server mode
+    let (kad_config1, mut kad_handle1) =
+        KademliaConfigBuilder::new().with_mode(KademliaMode::Client).build();
+    let (kad_config2, mut kad_handle2) = KademliaConfigBuilder::new().build();
+
+    let config1 = ConfigBuilder::new()
+        .with_tcp(TcpConfig {
+            listen_addresses: vec!["/ip6/::1/tcp/0".parse().unwrap()],
+            ..Default::default()
+        })
+        .with_libp2p_kademlia(kad_config1)
+        .build();
+
+    let config2 = ConfigBuilder::new()
+        .with_tcp(TcpConfig {
+            listen_addresses: vec!["/ip6/::1/tcp/0".parse().unwrap()],
+            ..Default::default()
+        })
+        .with_libp2p_kademlia(kad_config2)
+        .build();
+
+    let mut litep2p1 = Litep2p::new(config1).unwrap();
+    let mut litep2p2 = Litep2p::new(config2).unwrap();
+
+    // the server knows the client and queries it
+    kad_handle2
+        .add_known_peer(
+            *litep2p1.local_peer_id(),
+            litep2p1.listen_addresses().cloned().collect(),
+        )
+        .await;
+    let query = kad_handle2.find_node(PeerId::random()).await;
+
+    loop {
+        tokio::select! {
+            _ = tokio::time::sleep(tokio::time::Duration::from_secs(10)) => {
+                panic!("query did not finish in 10 secs")
+            }
+            _ = litep2p1.next_event() => {}
+            _ = litep2p2.next_event() => {}
+            _ = kad_handle1.next() => {}
+            event = kad_handle2.next() => match event {
+                Some(KademliaEvent::QueryFailed { query_id }) => {
+                    assert_eq!(query_id, query);
+                    break;
+                }
+                Some(KademliaEvent::FindNodeSuccess { .. }) => {
+                    panic!("client answered the query");
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn server_does_not_add_querying_client_to_routing_table() {
+    // node1 runs in client mode, node2 in server mode
+    let (kad_config1, mut kad_handle1) =
+        KademliaConfigBuilder::new().with_mode(KademliaMode::Client).build();
+    let (kad_config2, mut kad_handle2) = KademliaConfigBuilder::new().build();
+
+    let config1 = ConfigBuilder::new()
+        .with_tcp(TcpConfig {
+            listen_addresses: vec!["/ip6/::1/tcp/0".parse().unwrap()],
+            ..Default::default()
+        })
+        .with_libp2p_kademlia(kad_config1)
+        .build();
+
+    let config2 = ConfigBuilder::new()
+        .with_tcp(TcpConfig {
+            listen_addresses: vec!["/ip6/::1/tcp/0".parse().unwrap()],
+            ..Default::default()
+        })
+        .with_libp2p_kademlia(kad_config2)
+        .build();
+
+    let mut litep2p1 = Litep2p::new(config1).unwrap();
+    let mut litep2p2 = Litep2p::new(config2).unwrap();
+
+    // the client knows the server and queries it
+    kad_handle1
+        .add_known_peer(
+            *litep2p2.local_peer_id(),
+            litep2p2.listen_addresses().cloned().collect(),
+        )
+        .await;
+    let query1 = kad_handle1.find_node(PeerId::random()).await;
+
+    // the client's query succeeds as the server answers it
+    let mut query2 = None;
+
+    loop {
+        tokio::select! {
+            _ = tokio::time::sleep(tokio::time::Duration::from_secs(10)) => {
+                panic!("queries did not finish in 10 secs")
+            }
+            _ = litep2p1.next_event() => {}
+            _ = litep2p2.next_event() => {}
+            event = kad_handle1.next() => {
+                if let Some(KademliaEvent::FindNodeSuccess { query_id, .. }) = event {
+                    assert_eq!(query_id, query1);
+
+                    // the server answered but the client gave it no server evidence,
+                    // so the server's routing table must still be empty and its own
+                    // query must fail immediately
+                    query2 = Some(kad_handle2.find_node(PeerId::random()).await);
+                }
+            }
+            event = kad_handle2.next() => match event {
+                Some(KademliaEvent::QueryFailed { query_id }) => {
+                    assert_eq!(Some(query_id), query2);
+                    break;
+                }
+                Some(KademliaEvent::FindNodeSuccess { .. }) => {
+                    panic!("client was added to the server's routing table");
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn client_can_publish_records() {
+    // node1 runs in client mode, node2 in server mode
+    let (kad_config1, mut kad_handle1) =
+        KademliaConfigBuilder::new().with_mode(KademliaMode::Client).build();
+    let (kad_config2, mut kad_handle2) = KademliaConfigBuilder::new().build();
+
+    let config1 = ConfigBuilder::new()
+        .with_tcp(TcpConfig {
+            listen_addresses: vec!["/ip6/::1/tcp/0".parse().unwrap()],
+            ..Default::default()
+        })
+        .with_libp2p_kademlia(kad_config1)
+        .build();
+
+    let config2 = ConfigBuilder::new()
+        .with_tcp(TcpConfig {
+            listen_addresses: vec!["/ip6/::1/tcp/0".parse().unwrap()],
+            ..Default::default()
+        })
+        .with_libp2p_kademlia(kad_config2)
+        .build();
+
+    let mut litep2p1 = Litep2p::new(config1).unwrap();
+    let mut litep2p2 = Litep2p::new(config2).unwrap();
+
+    kad_handle1
+        .add_known_peer(
+            *litep2p2.local_peer_id(),
+            litep2p2.listen_addresses().cloned().collect(),
+        )
+        .await;
+
+    let record = Record::new(vec![1, 2, 3], vec![0x01]);
+    let query = kad_handle1.put_record(record.clone(), Quorum::One).await;
+
+    let mut put_record_success = false;
+    let mut incoming_record = false;
+
+    loop {
+        tokio::select! {
+            _ = tokio::time::sleep(tokio::time::Duration::from_secs(10)) => {
+                panic!("record was not published in 10 secs")
+            }
+            _ = litep2p1.next_event() => {}
+            _ = litep2p2.next_event() => {}
+            event = kad_handle1.next() => {
+                if let Some(KademliaEvent::PutRecordSuccess { query_id, key }) = event {
+                    assert_eq!(query_id, query);
+                    assert_eq!(key, record.key);
+                    put_record_success = true;
+                    if incoming_record {
+                        break
+                    }
+                }
+            }
+            event = kad_handle2.next() => {
+                if let Some(KademliaEvent::IncomingRecord { record: got_record }) = event {
+                    assert_eq!(got_record.key, record.key);
+                    assert_eq!(got_record.value, record.value);
+                    incoming_record = true;
+                    if put_record_success {
+                        break
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn client_mode_not_advertised_via_identify() {
+    // node1 runs in client mode, node2 in server mode, both with identify
+    let (kad_config1, _kad_handle1) =
+        KademliaConfigBuilder::new().with_mode(KademliaMode::Client).build();
+    let (kad_config2, _kad_handle2) = KademliaConfigBuilder::new().build();
+
+    let (identify_config1, mut identify_stream1) =
+        IdentifyConfig::new("/proto/1".to_string(), None);
+    let (identify_config2, mut identify_stream2) =
+        IdentifyConfig::new("/proto/1".to_string(), None);
+
+    let config1 = ConfigBuilder::new()
+        .with_tcp(TcpConfig {
+            listen_addresses: vec!["/ip6/::1/tcp/0".parse().unwrap()],
+            ..Default::default()
+        })
+        .with_libp2p_kademlia(kad_config1)
+        .with_libp2p_identify(identify_config1)
+        .build();
+
+    let config2 = ConfigBuilder::new()
+        .with_tcp(TcpConfig {
+            listen_addresses: vec!["/ip6/::1/tcp/0".parse().unwrap()],
+            ..Default::default()
+        })
+        .with_libp2p_kademlia(kad_config2)
+        .with_libp2p_identify(identify_config2)
+        .build();
+
+    let mut litep2p1 = Litep2p::new(config1).unwrap();
+    let mut litep2p2 = Litep2p::new(config2).unwrap();
+
+    let address2 = litep2p2.listen_addresses().next().unwrap().clone();
+    litep2p1.dial_address(address2).await.unwrap();
+
+    let kad_protocol = ProtocolName::from("/ipfs/kad/1.0.0");
+    let mut client_identified = false;
+    let mut server_identified = false;
+
+    while !client_identified || !server_identified {
+        tokio::select! {
+            _ = tokio::time::sleep(tokio::time::Duration::from_secs(10)) => {
+                panic!("peers were not identified in 10 secs")
+            }
+            _ = litep2p1.next_event() => {}
+            _ = litep2p2.next_event() => {}
+            event = identify_stream1.next() => {
+                // the client observes the server advertising kademlia
+                let IdentifyEvent::PeerIdentified { supported_protocols, .. } = event.unwrap();
+                assert!(supported_protocols.contains(&kad_protocol));
+                server_identified = true;
+            }
+            event = identify_stream2.next() => {
+                // the server observes the client not advertising kademlia
+                let IdentifyEvent::PeerIdentified { supported_protocols, .. } = event.unwrap();
+                assert!(!supported_protocols.contains(&kad_protocol));
+                client_identified = true;
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn discovered_peers_reported_but_not_added_to_routing_table() {
+    // node1 queries node2, which knows node3; node3 runs in client mode so it never
+    // answers node1 and must not be inserted into node1's routing table
+    let (kad_config1, mut kad_handle1) = KademliaConfigBuilder::new().build();
+    let (kad_config2, mut kad_handle2) = KademliaConfigBuilder::new().build();
+    let (kad_config3, mut kad_handle3) =
+        KademliaConfigBuilder::new().with_mode(KademliaMode::Client).build();
+
+    let make_config = |kad_config| {
+        ConfigBuilder::new()
+            .with_tcp(TcpConfig {
+                listen_addresses: vec!["/ip6/::1/tcp/0".parse().unwrap()],
+                ..Default::default()
+            })
+            .with_libp2p_kademlia(kad_config)
+            .build()
+    };
+
+    let mut litep2p1 = Litep2p::new(make_config(kad_config1)).unwrap();
+    let mut litep2p2 = Litep2p::new(make_config(kad_config2)).unwrap();
+    let mut litep2p3 = Litep2p::new(make_config(kad_config3)).unwrap();
+
+    let peer2 = *litep2p2.local_peer_id();
+    let peer3 = *litep2p3.local_peer_id();
+
+    kad_handle2
+        .add_known_peer(peer3, litep2p3.listen_addresses().cloned().collect())
+        .await;
+    kad_handle1
+        .add_known_peer(peer2, litep2p2.listen_addresses().cloned().collect())
+        .await;
+    let query = kad_handle1.find_node(PeerId::random()).await;
+
+    let mut discovered = Vec::new();
+    let mut routing_table_updates = Vec::new();
+
+    loop {
+        tokio::select! {
+            _ = tokio::time::sleep(tokio::time::Duration::from_secs(10)) => {
+                panic!("query did not finish in 10 secs")
+            }
+            _ = litep2p1.next_event() => {}
+            _ = litep2p2.next_event() => {}
+            _ = litep2p3.next_event() => {}
+            _ = kad_handle2.next() => {}
+            _ = kad_handle3.next() => {}
+            event = kad_handle1.next() => match event {
+                Some(KademliaEvent::PeersDiscovered { peers }) => discovered.extend(peers),
+                Some(KademliaEvent::RoutingTableUpdate { peers }) => routing_table_updates.extend(peers),
+                Some(KademliaEvent::FindNodeSuccess { query_id, .. }) => {
+                    assert_eq!(query_id, query);
+                    break;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    // node3 was learned from node2's response but only node2 proved it operates in server mode
+    assert_eq!(discovered, vec![peer3]);
+    assert_eq!(routing_table_updates, vec![peer2]);
+}
+
+/// Two nodes: `node1` serves `protocol` from the start, `node2` only has an unrelated
+/// Kademlia instance, as a node has other protocols that keep its connections open.
+fn runtime_kademlia_nodes(protocol: &ProtocolName) -> (Litep2p, Litep2p) {
+    let (kad_config2, kad_handle2) = KademliaConfigBuilder::new()
+        .with_protocol_names(vec![ProtocolName::from("/startup/kad")])
+        .build();
+    let (kad_config1, _kad_handle1) =
+        KademliaConfigBuilder::new().with_protocol_names(vec![protocol.clone()]).build();
+    let config1 = ConfigBuilder::new()
+        .with_tcp(TcpConfig {
+            listen_addresses: vec!["/ip6/::1/tcp/0".parse().unwrap()],
+            ..Default::default()
+        })
+        .with_libp2p_kademlia(kad_config1)
+        .build();
+    let config2 = ConfigBuilder::new()
+        .with_tcp(TcpConfig {
+            listen_addresses: vec!["/ip6/::1/tcp/0".parse().unwrap()],
+            ..Default::default()
+        })
+        .with_libp2p_kademlia(kad_config2)
+        // one connection to node1 at most, so a query can only succeed over the open one
+        .with_connection_limits(
+            litep2p::transport::ConnectionLimitsConfig::default().max_outgoing_connections(Some(1)),
+        )
+        .build();
+
+    // the handles are not used, and dropping one would stop its instance
+    std::mem::forget(_kad_handle1);
+    std::mem::forget(kad_handle2);
+    (
+        Litep2p::new(config1).unwrap(),
+        Litep2p::new(config2).unwrap(),
+    )
+}
+
+/// Query `node1` through `kad_handle2`, retrying a failed query up to `retries` times, and
+/// return how many connections `node2` established until a query succeeded.
+async fn find_node_through(
+    node1: &mut Litep2p,
+    node2: &mut Litep2p,
+    kad_handle2: &mut litep2p::protocol::libp2p::kademlia::KademliaHandle,
+    mut retries: usize,
+) -> usize {
+    let mut connections = 0;
+    kad_handle2
+        .add_known_peer(
+            *node1.local_peer_id(),
+            node1.listen_addresses().cloned().collect(),
+        )
+        .await;
+    let mut query = kad_handle2.find_node(PeerId::random()).await;
+
+    loop {
+        tokio::select! {
+            _ = tokio::time::sleep(tokio::time::Duration::from_secs(10)) => {
+                panic!("query did not finish in 10 secs")
+            }
+            _ = node1.next_event() => {}
+            event = node2.next_event() => {
+                if let Some(litep2p::Litep2pEvent::ConnectionEstablished { .. }) = event {
+                    connections += 1;
+                }
+            }
+            event = kad_handle2.next() => match event {
+                Some(KademliaEvent::FindNodeSuccess { query_id, .. }) => {
+                    assert_eq!(query_id, query);
+                    return connections;
+                }
+                Some(KademliaEvent::QueryFailed { query_id }) if query_id == query => {
+                    assert!(retries > 0, "query failed");
+                    retries -= 1;
+                    tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
+                    query = kad_handle2.find_node(PeerId::random()).await;
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+/// Connect `node2` to `node1`. With `settle`, keep both nodes running briefly afterwards, so that
+/// `node2`'s manager has recorded the connection.
+async fn connect(node1: &mut Litep2p, node2: &mut Litep2p, settle: bool) {
+    let address = node1.listen_addresses().next().unwrap().clone();
+    let address = address.with(Protocol::P2p((*node1.local_peer_id()).into()));
+    node2.dial_address(address).await.unwrap();
+    loop {
+        tokio::select! {
+            _ = tokio::time::sleep(tokio::time::Duration::from_secs(10)) => {
+                panic!("nodes did not connect in 10 secs")
+            }
+            _ = node1.next_event() => {}
+            event = node2.next_event() => {
+                if let Some(litep2p::Litep2pEvent::ConnectionEstablished { .. }) = event {
+                    break;
+                }
+            }
+        }
+    }
+    if settle {
+        let settled = tokio::time::sleep(tokio::time::Duration::from_millis(200));
+        tokio::pin!(settled);
+        loop {
+            tokio::select! {
+                _ = &mut settled => break,
+                _ = node1.next_event() => {}
+                _ = node2.next_event() => {}
+            }
+        }
+    }
+}
+
+/// Register a client-mode instance on `protocol` with `node2` once it is connected to `node1`,
+/// and query `node1` through it.
+async fn query_over_open_connection(settle: bool) {
+    let protocol = ProtocolName::from("/runtime/kad");
+    let (mut node1, mut node2) = runtime_kademlia_nodes(&protocol);
+    connect(&mut node1, &mut node2, settle).await;
+
+    let (kad_config2, mut kad_handle2) = KademliaConfigBuilder::new()
+        .with_protocol_names(vec![protocol])
+        .with_mode(KademliaMode::Client)
+        .build();
+    node2.register_kademlia(kad_config2).unwrap();
+
+    // the query goes over the connection that was already open
+    let connections = find_node_through(&mut node1, &mut node2, &mut kad_handle2, 0).await;
+    assert_eq!(connections, 0);
+}
+
+#[tokio::test]
+async fn kademlia_registered_at_runtime_uses_established_connections() {
+    query_over_open_connection(true).await;
+}
+
+/// The connection may still be reporting itself to the manager when the instance is registered.
+#[tokio::test]
+async fn kademlia_registered_at_runtime_uses_connections_being_set_up() {
+    query_over_open_connection(false).await;
+}
+
+#[tokio::test]
+async fn kademlia_registered_at_runtime_reaches_new_connections() {
+    let protocol = ProtocolName::from("/runtime/kad");
+    let (mut node1, mut node2) = runtime_kademlia_nodes(&protocol);
+
+    let (kad_config2, mut kad_handle2) = KademliaConfigBuilder::new()
+        .with_protocol_names(vec![protocol])
+        .with_mode(KademliaMode::Client)
+        .build();
+    node2.register_kademlia(kad_config2).unwrap();
+
+    let connections = find_node_through(&mut node1, &mut node2, &mut kad_handle2, 0).await;
+    assert_eq!(connections, 1);
+}
+
+#[tokio::test]
+async fn kademlia_registered_at_runtime_needs_unused_protocol_names() {
+    let protocol = ProtocolName::from("/runtime/kad");
+    let (mut node1, _node2) = runtime_kademlia_nodes(&protocol);
+
+    let (kad_config, _kad_handle) =
+        KademliaConfigBuilder::new().with_protocol_names(vec![protocol.clone()]).build();
+    assert!(matches!(
+        node1.register_kademlia(kad_config),
+        Err(litep2p::Error::ProtocolAlreadyExists(name)) if name == protocol,
+    ));
+}
+
+#[tokio::test]
+async fn kademlia_protocol_names_are_released_when_the_handle_is_dropped() {
+    let protocol = ProtocolName::from("/runtime/kad");
+    let (_node1, mut node2) = runtime_kademlia_nodes(&ProtocolName::from("/other/kad"));
+
+    let (kad_config, kad_handle) =
+        KademliaConfigBuilder::new().with_protocol_names(vec![protocol.clone()]).build();
+    node2.register_kademlia(kad_config).unwrap();
+    drop(kad_handle);
+
+    // the instance exits and unregisters while the node runs
+    let started = std::time::Instant::now();
+    loop {
+        let (kad_config, kad_handle) =
+            KademliaConfigBuilder::new().with_protocol_names(vec![protocol.clone()]).build();
+        match node2.register_kademlia(kad_config) {
+            Ok(()) => break,
+            Err(litep2p::Error::ProtocolAlreadyExists(_)) => drop(kad_handle),
+            Err(error) => panic!("unexpected error: {error:?}"),
+        }
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(10),
+            "names never released"
+        );
+        let _ =
+            tokio::time::timeout(tokio::time::Duration::from_millis(50), node2.next_event()).await;
+    }
+}
+
+// The instance stops on another worker, so a release racing with `shutdown` fails a later round.
+#[tokio::test(flavor = "multi_thread")]
+async fn kademlia_protocol_names_are_released_once_shut_down() {
+    let protocol = ProtocolName::from("/runtime/kad");
+    let (_node1, mut node2) = runtime_kademlia_nodes(&ProtocolName::from("/other/kad"));
+
+    for _ in 0..100 {
+        let (kad_config, kad_handle) =
+            KademliaConfigBuilder::new().with_protocol_names(vec![protocol.clone()]).build();
+        node2.register_kademlia(kad_config).unwrap();
+        kad_handle.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn server_kademlia_registered_at_runtime_serves_established_connections() {
+    let protocol = ProtocolName::from("/runtime/kad");
+    let (mut node1, mut node2) = runtime_kademlia_nodes(&ProtocolName::from("/other/kad"));
+    connect(&mut node1, &mut node2, true).await;
+
+    let (kad_config1, _kad_handle1) = KademliaConfigBuilder::new()
+        .with_protocol_names(vec![protocol.clone()])
+        .with_mode(KademliaMode::Server)
+        .build();
+    node1.register_kademlia(kad_config1).unwrap();
+    let (kad_config2, mut kad_handle2) = KademliaConfigBuilder::new()
+        .with_protocol_names(vec![protocol])
+        .with_mode(KademliaMode::Client)
+        .build();
+    node2.register_kademlia(kad_config2).unwrap();
+
+    let connections = find_node_through(&mut node1, &mut node2, &mut kad_handle2, 0).await;
+    assert_eq!(connections, 0);
+}
+
+#[tokio::test]
+async fn node_with_clashing_protocol_names_fails_to_start() {
+    let new_node = |config: ConfigBuilder| {
+        Litep2p::new(
+            config
+                .with_tcp(TcpConfig {
+                    listen_addresses: vec!["/ip6/::1/tcp/0".parse().unwrap()],
+                    ..Default::default()
+                })
+                .build(),
+        )
+        .err()
+    };
+    let kad_protocol = ProtocolName::from("/ipfs/kad/1.0.0");
+
+    let (kad_config1, _kad_handle1) = KademliaConfigBuilder::new().build();
+    let (kad_config2, _kad_handle2) = KademliaConfigBuilder::new().build();
+    assert!(matches!(
+        new_node(ConfigBuilder::new().with_libp2p_kademlia(kad_config1).with_libp2p_kademlia(kad_config2)),
+        Some(litep2p::Error::ProtocolAlreadyExists(name)) if name == kad_protocol,
+    ));
+
+    let (notif_config, _notif_handle) =
+        litep2p::protocol::notification::ConfigBuilder::new(ProtocolName::from("/notif/1"))
+            .with_max_size(1024)
+            .with_handshake(vec![1])
+            .with_fallback_names(vec![kad_protocol.clone()])
+            .build();
+    let (kad_config, _kad_handle) = KademliaConfigBuilder::new().build();
+    assert!(matches!(
+        new_node(ConfigBuilder::new().with_notification_protocol(notif_config).with_libp2p_kademlia(kad_config)),
+        Some(litep2p::Error::ProtocolAlreadyExists(name)) if name == kad_protocol,
+    ));
 }

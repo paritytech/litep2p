@@ -21,25 +21,28 @@
 use crate::{
     mock::substream::{DummySubstream, MockSubstream},
     protocol::{
+        connection::ConnectionHandle,
         request_response::{
-            ConfigBuilder, DialOptions, RequestResponseError, RequestResponseEvent,
-            RequestResponseHandle, RequestResponseProtocol,
+            ConfigBuilder, DialOptions, RejectReason, RequestContext, RequestResponseError,
+            RequestResponseEvent, RequestResponseHandle, RequestResponseProtocol,
         },
-        InnerTransportEvent, SubstreamError, SubstreamKeepAlive, TransportService,
+        InnerTransportEvent, ProtocolCommand, SubstreamError, SubstreamKeepAlive, TransportService,
     },
     substream::Substream,
     transport::{
         manager::{TransportManager, TransportManagerBuilder},
-        KEEP_ALIVE_TIMEOUT,
+        Endpoint, KEEP_ALIVE_TIMEOUT,
     },
-    types::{RequestId, SubstreamId},
+    types::{ConnectionId, RequestId, SubstreamId},
     Error, PeerId, ProtocolName,
 };
 
-use futures::StreamExt;
-use tokio::sync::mpsc::Sender;
+use bytes::BytesMut;
+use futures::{FutureExt, StreamExt};
+use multiaddr::Multiaddr;
+use tokio::sync::mpsc::{channel, Sender};
 
-use std::task::Poll;
+use std::{io::ErrorKind, task::Poll, time::Duration};
 
 // create new protocol for testing
 fn protocol() -> (
@@ -205,6 +208,190 @@ async fn inbound_substream_error() {
     }
 }
 
+#[tokio::test]
+async fn inbound_request_read_times_out() {
+    let (mut protocol, _handle, _manager, _tx) = protocol();
+    protocol.timeout = Duration::from_millis(100);
+
+    let peer = PeerId::random();
+    protocol.on_connection_established(peer).await.unwrap();
+    protocol
+        .on_inbound_substream(
+            peer,
+            None,
+            Substream::new_mock(
+                peer,
+                SubstreamId::from(0usize),
+                Box::new(DummySubstream::new()),
+            ),
+        )
+        .await
+        .unwrap();
+
+    let (peer, request_id, request, substream) =
+        protocol.pending_inbound_requests.next().await.unwrap();
+    assert_eq!(request, Err(SubstreamError::IoError(ErrorKind::TimedOut)));
+    assert!(protocol.peers.get(&peer).unwrap().active_inbound.contains_key(&request_id));
+
+    assert!(matches!(
+        protocol.on_inbound_request(peer, request_id, request, substream).await,
+        Err(Error::InvalidData)
+    ));
+    assert!(protocol.peers.get(&peer).unwrap().active_inbound.is_empty());
+    assert!(protocol.pending_inbound_requests.is_empty());
+    assert!(protocol.pending_outbound_responses.is_empty());
+}
+
+#[tokio::test]
+async fn rejected_inbound_substream_does_not_wait_for_close() {
+    let (mut protocol, _handle, _manager, _tx) = protocol();
+    protocol.max_concurrent_inbound_requests = Some(0);
+
+    let peer = PeerId::random();
+    protocol.on_connection_established(peer).await.unwrap();
+
+    let mut substream = MockSubstream::new();
+    substream.expect_poll_close().returning(|_| Poll::Pending);
+
+    let result = protocol
+        .on_inbound_substream(
+            peer,
+            None,
+            Substream::new_mock(peer, SubstreamId::from(0usize), Box::new(substream)),
+        )
+        .now_or_never();
+
+    assert!(matches!(result, Some(Ok(()))));
+    assert_eq!(protocol.pending_rejected_closes.len(), 1);
+    assert!(protocol.pending_inbound_requests.is_empty());
+}
+
+#[tokio::test]
+async fn closing_rejected_substreams_does_not_occupy_request_slots() {
+    let (mut protocol, _handle, _manager, _tx) = protocol();
+    protocol.max_concurrent_inbound_requests = Some(1);
+
+    let peer = PeerId::random();
+    protocol.on_connection_established(peer).await.unwrap();
+
+    let mut active = MockSubstream::new();
+    active.expect_poll_next().returning(|_| Poll::Ready(None));
+    protocol
+        .on_inbound_substream(
+            peer,
+            None,
+            Substream::new_mock(peer, SubstreamId::from(0usize), Box::new(active)),
+        )
+        .await
+        .unwrap();
+
+    // A close that never completes, like a QUIC finish waiting for the peer's ACK.
+    let mut rejected = MockSubstream::new();
+    rejected.expect_poll_close().returning(|_| Poll::Pending);
+    protocol
+        .on_inbound_substream(
+            peer,
+            None,
+            Substream::new_mock(peer, SubstreamId::from(1usize), Box::new(rejected)),
+        )
+        .await
+        .unwrap();
+    assert!(protocol.pending_rejected_closes.next().now_or_never().is_none());
+
+    let (peer, request_id, request, substream) =
+        protocol.pending_inbound_requests.next().await.unwrap();
+    let _ = protocol.on_inbound_request(peer, request_id, request, substream).await;
+    assert!(protocol.pending_inbound_requests.is_empty());
+
+    protocol
+        .on_inbound_substream(
+            peer,
+            None,
+            Substream::new_mock(
+                peer,
+                SubstreamId::from(2usize),
+                Box::new(DummySubstream::new()),
+            ),
+        )
+        .await
+        .unwrap();
+    assert_eq!(protocol.pending_inbound_requests.len(), 1);
+}
+
+#[tokio::test]
+async fn outbound_request_timeout_does_not_wait_for_close() {
+    let (mut protocol, _handle, _manager, _tx) = protocol();
+    protocol.timeout = Duration::from_millis(100);
+
+    let peer = PeerId::random();
+    let substream_id = SubstreamId::from(0usize);
+    let request_id = RequestId::from(0usize);
+    protocol.pending_outbound.insert(
+        substream_id,
+        RequestContext::new(peer, request_id, vec![1, 2, 3], None),
+    );
+
+    let mut substream = MockSubstream::new();
+    substream.expect_poll_ready().returning(|_| Poll::Ready(Ok(())));
+    substream.expect_start_send().returning(|_| Ok(()));
+    substream.expect_poll_flush().returning(|_| Poll::Ready(Ok(())));
+    substream.expect_poll_next().returning(|_| Poll::Pending);
+    substream.expect_poll_close().returning(|_| Poll::Pending);
+
+    protocol
+        .on_outbound_substream(
+            peer,
+            substream_id,
+            Substream::new_mock(peer, substream_id, Box::new(substream)),
+            None,
+        )
+        .await
+        .unwrap();
+
+    let (_, _, _, result) =
+        tokio::time::timeout(Duration::from_secs(5), protocol.pending_inbound.next())
+            .await
+            .expect("timeout must not wait for the substream to close")
+            .unwrap();
+    assert!(matches!(result, Err(RequestResponseError::Timeout)));
+}
+
+#[tokio::test]
+async fn rejected_inbound_request_does_not_wait_for_close() {
+    let (mut protocol, mut handle, _manager, _tx) = protocol();
+
+    let peer = PeerId::random();
+    protocol.on_connection_established(peer).await.unwrap();
+    let request_id = protocol.next_request_id();
+    protocol.peers.get_mut(&peer).unwrap().active_inbound.insert(request_id, None);
+
+    let mut substream = MockSubstream::new();
+    substream.expect_poll_close().returning(|_| Poll::Pending);
+
+    protocol
+        .on_inbound_request(
+            peer,
+            request_id,
+            Ok(BytesMut::from(&b"hello"[..])),
+            Substream::new_mock(peer, SubstreamId::from(0usize), Box::new(substream)),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        handle.next().await,
+        Some(RequestResponseEvent::RequestReceived { .. })
+    ));
+    handle.reject_request(request_id);
+
+    tokio::time::timeout(
+        Duration::from_secs(1),
+        protocol.pending_outbound_responses.next(),
+    )
+    .await
+    .expect("rejection must not wait for the substream to close");
+    assert!(protocol.pending_outbound_responses.is_empty());
+}
+
 // when a peer who had an active inbound substream disconnects, verify that the substream is removed
 // from `pending_inbound_requests` so it doesn't generate new wake-up notifications
 #[tokio::test]
@@ -298,4 +485,97 @@ async fn request_failure_reported_once() {
         event => panic!("read an unexpected event from handle: {event:?}"),
     })
     .await;
+}
+
+// when the primary connection is closed while a secondary connection exists, the protocol is not
+// notified about the closed connection, but a request that was already issued over it can never
+// succeed and must be reported as failed
+#[tokio::test]
+async fn request_over_replaced_primary_connection_fails() {
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+        .try_init();
+
+    let (protocol, mut handle, _manager, tx) = protocol();
+    let peer = PeerId::random();
+
+    // register primary and secondary connection before the event loop is started so that they
+    // are handled before the request, `RequestResponseProtocol` polls network events first
+    let (cmd_tx1, mut cmd_rx1) = channel(64);
+    tx.send(InnerTransportEvent::ConnectionEstablished {
+        peer,
+        connection: ConnectionId::from(0usize),
+        endpoint: Endpoint::dialer(Multiaddr::empty(), ConnectionId::from(0usize)),
+        sender: ConnectionHandle::new(ConnectionId::from(0usize), cmd_tx1),
+    })
+    .await
+    .unwrap();
+
+    let (cmd_tx2, _cmd_rx2) = channel(64);
+    tx.send(InnerTransportEvent::ConnectionEstablished {
+        peer,
+        connection: ConnectionId::from(1usize),
+        endpoint: Endpoint::dialer(Multiaddr::empty(), ConnectionId::from(1usize)),
+        sender: ConnectionHandle::new(ConnectionId::from(1usize), cmd_tx2),
+    })
+    .await
+    .unwrap();
+
+    tokio::spawn(protocol.run());
+
+    let request_id =
+        handle.send_request(peer, vec![1, 3, 3, 7], DialOptions::Reject).await.unwrap();
+
+    // the request is issued over the primary connection and the transport never reports back
+    match cmd_rx1.recv().await {
+        Some(ProtocolCommand::OpenSubstream { connection_id, .. }) => {
+            assert_eq!(connection_id, ConnectionId::from(0usize));
+        }
+        command => panic!("unexpected command: {command:?}"),
+    }
+
+    tx.send(InnerTransportEvent::ConnectionClosed {
+        peer,
+        connection: ConnectionId::from(0usize),
+    })
+    .await
+    .unwrap();
+
+    match handle.next().await {
+        Some(RequestResponseEvent::RequestFailed {
+            peer: failed_peer,
+            request_id: failed_request,
+            error,
+        }) => {
+            assert_eq!(failed_peer, peer);
+            assert_eq!(failed_request, request_id);
+            assert!(std::matches!(
+                error,
+                RequestResponseError::Rejected(RejectReason::ConnectionClosed)
+            ));
+        }
+        event => panic!("unexpected event: {event:?}"),
+    }
+}
+
+#[tokio::test]
+async fn yamux_open_on_closed_connection_is_connection_closed() {
+    use crate::{
+        protocol::Direction,
+        yamux::{Config, Connection, Control, Mode},
+    };
+    use tokio_util::compat::TokioAsyncReadCompatExt;
+
+    let (local, _remote) = tokio::io::duplex(1024);
+    let (mut control, connection) = Control::new(Connection::new(
+        local.compat(),
+        Config::default(),
+        Mode::Client,
+    ));
+    drop(connection);
+
+    let error = control.open_stream().await.unwrap_err();
+    let error = SubstreamError::YamuxError(error, Direction::Outbound(SubstreamId::from(0usize)));
+
+    assert_eq!(RejectReason::from(error), RejectReason::ConnectionClosed);
 }

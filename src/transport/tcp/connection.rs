@@ -24,7 +24,7 @@ use crate::{
         ed25519::Keypair,
         noise::{self, NoiseSocket},
     },
-    error::{Error, NegotiationError, SubstreamError},
+    error::{NegotiationError, SubstreamError},
     multistream_select::{dialer_select_proto, listener_select_proto, Negotiated, Version},
     protocol::{Direction, Permit, ProtocolCommand, ProtocolSet, SubstreamKeepAlive},
     substream,
@@ -80,9 +80,6 @@ pub struct NegotiatedSubstream {
     /// Permit held until the negotiated substream is reported back to
     /// [`TransportService`](crate::protocol::TransportService) and connection upgraded.
     permit: Permit,
-
-    /// Whether to store the permit as long as substream exists.
-    keep_alive: SubstreamKeepAlive,
 }
 
 /// TCP connection error.
@@ -274,7 +271,6 @@ impl TcpConnection {
         mut control: crate::yamux::Control,
         substream_id: SubstreamId,
         permit: Permit,
-        keep_alive: SubstreamKeepAlive,
         protocol: ProtocolName,
         fallback_names: Vec<ProtocolName>,
         open_timeout: Duration,
@@ -315,7 +311,6 @@ impl TcpConnection {
             direction: Direction::Outbound(substream_id),
             protocol,
             permit,
-            keep_alive,
         })
     }
 
@@ -328,31 +323,23 @@ impl TcpConnection {
         yamux_config: crate::yamux::Config,
         max_read_ahead_factor: usize,
         max_write_buffer_size: usize,
-        connection_open_timeout: Duration,
         substream_open_timeout: Duration,
     ) -> Result<NegotiatedConnection, NegotiationError> {
         tracing::debug!(target: LOG_TARGET, ?address, "accept connection");
 
-        match tokio::time::timeout(connection_open_timeout, async move {
-            Self::negotiate_connection(
-                stream,
-                None,
-                connection_id,
-                keypair,
-                Role::Listener,
-                AddressType::Socket(address),
-                yamux_config,
-                max_read_ahead_factor,
-                max_write_buffer_size,
-                substream_open_timeout,
-            )
-            .await
-        })
+        Self::negotiate_connection(
+            stream,
+            None,
+            connection_id,
+            keypair,
+            Role::Listener,
+            AddressType::Socket(address),
+            yamux_config,
+            max_read_ahead_factor,
+            max_write_buffer_size,
+            substream_open_timeout,
+        )
         .await
-        {
-            Err(_) => Err(NegotiationError::Timeout),
-            Ok(result) => result,
-        }
     }
 
     /// Accept substream.
@@ -360,7 +347,7 @@ impl TcpConnection {
         stream: crate::yamux::Stream,
         permit: Permit,
         substream_id: SubstreamId,
-        protocols: HashMap<ProtocolName, SubstreamKeepAlive>,
+        protocols: Arc<HashMap<ProtocolName, SubstreamKeepAlive>>,
         open_timeout: Duration,
     ) -> Result<NegotiatedSubstream, NegotiationError> {
         tracing::trace!(
@@ -372,7 +359,6 @@ impl TcpConnection {
         let protocol_names = protocols.keys().map(|protocol| &**protocol).collect::<Vec<&str>>();
         let (io, protocol) =
             Self::negotiate_protocol(stream, &Role::Listener, protocol_names, open_timeout).await?;
-        let keep_alive = *protocols.get(&protocol).expect("protocol to be one of the keys");
 
         tracing::trace!(
             target: LOG_TARGET,
@@ -386,7 +372,6 @@ impl TcpConnection {
             direction: Direction::Inbound,
             protocol,
             permit,
-            keep_alive,
         })
     }
 
@@ -515,11 +500,11 @@ impl TcpConnection {
 
     /// Handles the yamux substream.
     ///
-    /// Returns `true` if the connection handler should exit.
+    /// Returns `true` if the connection is closed.
     async fn handle_yamux_substream(
         &mut self,
         substream: Option<Result<crate::yamux::Stream, crate::yamux::ConnectionError>>,
-    ) -> crate::Result<bool> {
+    ) -> bool {
         match substream {
             Some(Ok(stream)) => {
                 let substream_id = {
@@ -530,7 +515,14 @@ impl TcpConnection {
                 // This permit will be passed on until the substream is reported to the
                 // [`TransportService`](crate::protocol::TransportService), where the connection
                 // will be upgraded and the permit won't be needed anymore.
-                let permit = self.protocol_set.try_get_permit().ok_or(Error::ConnectionClosed)?;
+                let Some(permit) = self.protocol_set.try_get_permit() else {
+                    tracing::debug!(
+                        target: LOG_TARGET,
+                        peer = ?self.peer,
+                        "protocols have disconnected, closing connection",
+                    );
+                    return true;
+                };
                 let open_timeout = self.substream_open_timeout;
 
                 self.pending_substreams.push(Box::pin(async move {
@@ -559,7 +551,7 @@ impl TcpConnection {
                     }
                 }));
 
-                Ok(false)
+                false
             }
             Some(Err(error)) => {
                 tracing::debug!(
@@ -568,27 +560,22 @@ impl TcpConnection {
                     ?error,
                     "connection closed with error",
                 );
-
-                self.protocol_set
-                    .report_connection_closed(self.peer, self.endpoint.connection_id())
-                    .await?;
-                Ok(true)
+                true
             }
             None => {
                 tracing::debug!(target: LOG_TARGET, peer = ?self.peer, "connection closed");
-                self.protocol_set
-                    .report_connection_closed(self.peer, self.endpoint.connection_id())
-                    .await?;
-                Ok(true)
+                true
             }
         }
     }
 
     /// Handles negotiated substream results.
+    ///
+    /// Returns `true` if the connection is closed.
     async fn handle_negotiated_substream(
         &mut self,
         result: Result<NegotiatedSubstream, ConnectionError>,
-    ) -> crate::Result<()> {
+    ) -> bool {
         match result {
             Err(error) => {
                 tracing::debug!(
@@ -613,22 +600,21 @@ impl TcpConnection {
                     } => (protocol, substream_id, error),
                 };
 
-                match (protocol, substream_id) {
-                    (Some(protocol), Some(substream_id)) => {
-                        self.protocol_set
-                            .report_substream_open_failure(protocol.clone(), substream_id, error)
-                            .await
-                            .inspect_err(|error| {
-                                tracing::error!(
-                                    target: LOG_TARGET,
-                                    ?protocol,
-                                    endpoint = ?self.endpoint,
-                                    ?error,
-                                    "failed to register substream open failure to protocol"
-                                );
-                            })?;
+                if let (Some(protocol), Some(substream_id)) = (protocol, substream_id) {
+                    if let Err(error) = self
+                        .protocol_set
+                        .report_substream_open_failure(protocol.clone(), substream_id, error)
+                        .await
+                    {
+                        tracing::error!(
+                            target: LOG_TARGET,
+                            ?protocol,
+                            endpoint = ?self.endpoint,
+                            ?error,
+                            "failed to register substream open failure to protocol"
+                        );
+                        return true;
                     }
-                    _ => {}
                 }
             }
             Ok(substream) => {
@@ -638,16 +624,18 @@ impl TcpConnection {
                 let socket = FuturesAsyncReadCompatExt::compat(substream.io);
                 let bandwidth_sink = self.bandwidth_sink.clone();
                 let opening_permit = substream.permit;
-                let lifetime_permit = substream.keep_alive.then(|| opening_permit.clone());
 
-                let substream = substream::Substream::new_tcp(
-                    self.peer,
-                    substream_id,
-                    Substream::new(socket, bandwidth_sink, lifetime_permit),
-                    self.protocol_set.protocol_codec(&protocol),
-                );
+                let substream = |codec, lifetime_permit| {
+                    substream::Substream::new_tcp(
+                        self.peer,
+                        substream_id,
+                        Substream::new(socket, bandwidth_sink, lifetime_permit),
+                        codec,
+                    )
+                };
 
-                self.protocol_set
+                if let Err(error) = self
+                    .protocol_set
                     .report_substream_open(
                         self.peer,
                         protocol.clone(),
@@ -656,29 +644,27 @@ impl TcpConnection {
                         opening_permit,
                     )
                     .await
-                    .inspect_err(|error| {
-                        tracing::error!(
-                            target: LOG_TARGET,
-                            ?protocol,
-                            peer = ?self.peer,
-                            endpoint = ?self.endpoint,
-                            ?error,
-                            "failed to register opened substream to protocol",
-                        );
-                    })?;
+                {
+                    tracing::error!(
+                        target: LOG_TARGET,
+                        ?protocol,
+                        peer = ?self.peer,
+                        endpoint = ?self.endpoint,
+                        ?error,
+                        "failed to register opened substream to protocol",
+                    );
+                    return true;
+                }
             }
         }
 
-        Ok(())
+        false
     }
 
     /// Handles protocol command.
     ///
-    /// Returns `true` if the connection handler should exit.
-    async fn handle_protocol_command(
-        &mut self,
-        command: Option<ProtocolCommand>,
-    ) -> crate::Result<bool> {
+    /// Returns `true` if the connection is closed.
+    async fn handle_protocol_command(&mut self, command: Option<ProtocolCommand>) -> bool {
         match command {
             Some(ProtocolCommand::OpenSubstream {
                 protocol,
@@ -686,7 +672,7 @@ impl TcpConnection {
                 substream_id,
                 connection_id,
                 permit,
-                keep_alive,
+                keep_alive: _,
             }) => {
                 let control = self.control.clone();
                 let open_timeout = self.substream_open_timeout;
@@ -706,7 +692,6 @@ impl TcpConnection {
                             control,
                             substream_id,
                             permit,
-                            keep_alive,
                             protocol.clone(),
                             fallback_names,
                             open_timeout,
@@ -727,7 +712,7 @@ impl TcpConnection {
                     }
                 }));
 
-                Ok(false)
+                false
             }
             Some(ProtocolCommand::ForceClose) => {
                 tracing::debug!(
@@ -736,52 +721,446 @@ impl TcpConnection {
                     connection_id = ?self.endpoint.connection_id(),
                     "force closing connection",
                 );
-
-                self.protocol_set
-                    .report_connection_closed(self.peer, self.endpoint.connection_id())
-                    .await?;
-                Ok(true)
+                true
             }
             None => {
                 tracing::debug!(target: LOG_TARGET, "protocols have disconnected, closing connection");
-                self.protocol_set
-                    .report_connection_closed(self.peer, self.endpoint.connection_id())
-                    .await?;
-                Ok(true)
+                true
             }
         }
     }
 
     /// Start the connection event loop without notifying protocols.
     /// This is used when protocols have already been notified during accept().
-    pub(crate) async fn start(mut self) -> crate::Result<()> {
+    ///
+    /// Runs until the connection is closed.
+    pub(crate) async fn start(mut self) {
         loop {
             tokio::select! {
                 substream = self.connection.next() => {
-                    if self.handle_yamux_substream(substream).await? {
-                        return Ok(());
+                    if self.handle_yamux_substream(substream).await {
+                        break;
                     }
                 },
                 substream = self.pending_substreams.select_next_some(), if !self.pending_substreams.is_empty() => {
-                    self.handle_negotiated_substream(substream).await?;
+                    if self.handle_negotiated_substream(substream).await {
+                        break;
+                    }
                 }
                 protocol = self.protocol_set.next() => {
-                    if self.handle_protocol_command(protocol).await? {
-                        return Ok(())
+                    if self.handle_protocol_command(protocol).await {
+                        break;
                     }
                 }
             }
+        }
+
+        if let Err(error) = self
+            .protocol_set
+            .report_connection_closed(self.peer, self.endpoint.connection_id())
+            .await
+        {
+            tracing::debug!(
+                target: LOG_TARGET,
+                peer = ?self.peer,
+                connection_id = ?self.endpoint.connection_id(),
+                ?error,
+                "failed to report connection closed",
+            );
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use crate::transport::tcp::TcpTransport;
+    use crate::{
+        codec::ProtocolCodec,
+        protocol::InnerTransportEvent,
+        transport::{
+            manager::{InboundProtocol, ProtocolContext, ProtocolRegistry, TransportManagerEvent},
+            tcp::TcpTransport,
+        },
+        yamux::MAX_ACK_BACKLOG,
+    };
 
     use super::*;
-    use hickory_resolver::{name_server::TokioConnectionProvider, TokioResolver};
-    use tokio::{io::AsyncWriteExt, net::TcpListener};
+    use futures::AsyncWriteExt as _;
+    use hickory_resolver::{net::runtime::TokioRuntimeProvider, TokioResolver};
+    use tokio::{io::AsyncWriteExt, net::TcpListener, sync::mpsc::channel};
+
+    /// Negotiate a TCP + noise + yamux connection pair over loopback.
+    ///
+    /// Returns the listener side first and the dialer side second.
+    async fn negotiated_pair() -> (NegotiatedConnection, NegotiatedConnection) {
+        let listener = TcpListener::bind("[::1]:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+
+        let dialer = tokio::spawn(async move {
+            let stream = TcpStream::connect(address).await.unwrap();
+            TcpConnection::negotiate_connection(
+                stream,
+                None,
+                ConnectionId::from(1usize),
+                Keypair::generate(),
+                Role::Dialer,
+                AddressType::Socket(address),
+                Default::default(),
+                5,
+                2,
+                Duration::from_secs(10),
+            )
+            .await
+            .unwrap()
+        });
+
+        let (stream, remote_address) = listener.accept().await.unwrap();
+        let listener = TcpConnection::negotiate_connection(
+            stream,
+            None,
+            ConnectionId::from(0usize),
+            Keypair::generate(),
+            Role::Listener,
+            AddressType::Socket(remote_address),
+            Default::default(),
+            5,
+            2,
+            Duration::from_secs(10),
+        )
+        .await
+        .unwrap();
+
+        (listener, dialer.await.unwrap())
+    }
+
+    /// The remote opens a substream at the same time the last protocol handle is dropped.
+    ///
+    /// In `start()` both the yamux substream and the closed command channel are ready and
+    /// `select!` may serve the substream first. `handle_yamux_substream()` then fails to acquire
+    /// a permit and must close the connection, after which `start()` reports the closed
+    /// connection to the protocols and the manager.
+    #[tokio::test]
+    async fn inbound_substream_after_protocols_disconnected_reports_connection_closed() {
+        let _ = tracing_subscriber::fmt()
+            .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+            .try_init();
+
+        let (local, remote) = negotiated_pair().await;
+        let peer = local.peer;
+        let connection_id = local.endpoint.connection_id();
+
+        let (mgr_tx, mut mgr_rx) = channel(64);
+        let (protocol_tx, mut protocol_rx) = channel(64);
+        let mut protocol_set = ProtocolSet::new(
+            connection_id,
+            mgr_tx,
+            Default::default(),
+            HashMap::from_iter([(
+                ProtocolName::from("/notif/1"),
+                ProtocolContext {
+                    tx: protocol_tx,
+                    codec: ProtocolCodec::Identity(32),
+                    fallback_names: Vec::new(),
+                    keep_alive: SubstreamKeepAlive::Yes,
+                    inbound: InboundProtocol::Accept,
+                },
+            )])
+            .into(),
+        );
+        protocol_set.report_connection_established(peer, local.endpoint.clone()).await;
+        let handle = match protocol_rx.recv().await.unwrap() {
+            InnerTransportEvent::ConnectionEstablished { sender, .. } => sender,
+            event => panic!("unexpected event: {event:?}"),
+        };
+        let mut connection = TcpConnection::new(
+            local,
+            protocol_set,
+            BandwidthSink::new(),
+            Default::default(),
+        );
+
+        // The remote opens a substream while the connection is still active.
+        let NegotiatedConnection {
+            connection: mut remote_connection,
+            control: mut remote_control,
+            ..
+        } = remote;
+        tokio::spawn(async move { while remote_connection.next().await.is_some() {} });
+        let mut remote_stream = remote_control.open_stream().await.unwrap();
+        remote_stream.write_all(b"/notif/1").await.unwrap();
+
+        // The last protocol handle is dropped before the inbound substream is served.
+        drop(handle);
+        assert!(connection.protocol_set.try_get_permit().is_none());
+
+        let substream = connection.connection.next().await;
+        assert!(std::matches!(substream, Some(Ok(_))));
+        assert!(
+            connection.handle_yamux_substream(substream).await,
+            "connection must close when no protocol holds it"
+        );
+
+        // The event loop exits and reports the closed connection.
+        tokio::time::timeout(Duration::from_secs(10), connection.start())
+            .await
+            .expect("connection event loop must exit");
+
+        match mgr_rx.recv().await {
+            Some(TransportManagerEvent::ConnectionClosed {
+                peer: closed_peer,
+                connection: closed_connection,
+            }) => {
+                assert_eq!(closed_peer, peer);
+                assert_eq!(closed_connection, connection_id);
+            }
+            None => panic!("manager was not notified about the closed connection"),
+        }
+        match protocol_rx.recv().await {
+            Some(InnerTransportEvent::ConnectionClosed {
+                peer: closed_peer,
+                connection: closed_connection,
+            }) => {
+                assert_eq!(closed_peer, peer);
+                assert_eq!(closed_connection, connection_id);
+            }
+            event => panic!("protocol was not notified about the closed connection: {event:?}"),
+        }
+    }
+
+    // Service A is dropped and service B registers the same name while the connection negotiates
+    // an inbound substream. Returns whether B's substream keeps the connection open.
+    async fn reregistered_substream_keeps_connection_alive(
+        keep_alive_a: SubstreamKeepAlive,
+        keep_alive_b: SubstreamKeepAlive,
+    ) -> bool {
+        let (local, remote) = negotiated_pair().await;
+        let protocol = ProtocolName::from("/notif/1");
+        let context = |tx, keep_alive| ProtocolContext {
+            tx,
+            codec: ProtocolCodec::Identity(32),
+            fallback_names: Vec::new(),
+            keep_alive,
+            inbound: InboundProtocol::Accept,
+        };
+
+        let (tx_a, mut rx_a) = channel(64);
+        let registry = ProtocolRegistry::from(HashMap::from_iter([(
+            protocol.clone(),
+            context(tx_a.clone(), keep_alive_a),
+        )]));
+        let mut protocol_set = ProtocolSet::new(
+            local.endpoint.connection_id(),
+            channel(64).0,
+            Default::default(),
+            registry.clone(),
+        );
+        protocol_set
+            .report_connection_established(local.peer, local.endpoint.clone())
+            .await;
+        let Some(InnerTransportEvent::ConnectionEstablished {
+            sender: handle_a, ..
+        }) = rx_a.recv().await
+        else {
+            panic!("service A wasn't told about the connection");
+        };
+        let mut connection = TcpConnection::new(
+            local,
+            protocol_set,
+            BandwidthSink::new(),
+            Default::default(),
+        );
+
+        let NegotiatedConnection {
+            connection: mut remote_connection,
+            control: mut remote_control,
+            ..
+        } = remote;
+        tokio::spawn(async move { while remote_connection.next().await.is_some() {} });
+        let remote_stream = remote_control.open_stream().await.unwrap();
+        // The listener's confirmation is flushed on first write, so the dialer never completes.
+        tokio::spawn(TcpConnection::negotiate_protocol(
+            remote_stream,
+            &Role::Dialer,
+            vec!["/notif/1"],
+            Duration::from_secs(10),
+        ));
+        let substream = connection.connection.next().await;
+        assert!(!connection.handle_yamux_substream(substream).await);
+
+        assert!(registry.remove(&protocol, &tx_a));
+        let (tx_b, mut rx_b) = channel(64);
+        registry.insert(protocol.clone(), context(tx_b, keep_alive_b));
+
+        let negotiated = loop {
+            tokio::select! {
+                negotiated = connection.pending_substreams.next() => break negotiated.unwrap(),
+                _ = connection.connection.next() => {}
+            }
+        };
+        assert!(!connection.handle_negotiated_substream(negotiated).await);
+
+        let Ok(InnerTransportEvent::SubstreamOpened {
+            substream: _substream,
+            ..
+        }) = rx_b.try_recv()
+        else {
+            panic!("service B didn't receive the substream");
+        };
+        drop(handle_a);
+
+        connection.protocol_set.try_get_permit().is_some()
+    }
+
+    #[tokio::test]
+    async fn reregistered_substream_without_keep_alive_does_not_keep_connection_alive() {
+        assert!(
+            !reregistered_substream_keeps_connection_alive(
+                SubstreamKeepAlive::Yes,
+                SubstreamKeepAlive::No
+            )
+            .await
+        );
+    }
+
+    #[tokio::test]
+    async fn reregistered_substream_with_keep_alive_keeps_connection_alive() {
+        assert!(
+            reregistered_substream_keeps_connection_alive(
+                SubstreamKeepAlive::No,
+                SubstreamKeepAlive::Yes
+            )
+            .await
+        );
+    }
+
+    #[tokio::test]
+    async fn substream_opens_beyond_ack_backlog_complete() {
+        let _ = tracing_subscriber::fmt()
+            .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+            .try_init();
+
+        let (local, remote) = negotiated_pair().await;
+        let peer = local.peer;
+
+        let (mgr_tx, _mgr_rx) = channel(64);
+        let (protocol_tx, mut protocol_rx) = channel(1024);
+        let mut protocol_set = ProtocolSet::new(
+            local.endpoint.connection_id(),
+            mgr_tx,
+            Default::default(),
+            HashMap::from_iter([(
+                ProtocolName::from("/proto/1"),
+                ProtocolContext {
+                    tx: protocol_tx,
+                    codec: ProtocolCodec::Identity(32),
+                    fallback_names: Vec::new(),
+                    keep_alive: SubstreamKeepAlive::Yes,
+                    inbound: InboundProtocol::Accept,
+                },
+            )])
+            .into(),
+        );
+        protocol_set.report_connection_established(peer, local.endpoint.clone()).await;
+        let mut handle = match protocol_rx.recv().await.unwrap() {
+            InnerTransportEvent::ConnectionEstablished { sender, .. } => sender,
+            event => panic!("unexpected event: {event:?}"),
+        };
+        let connection = TcpConnection::new(
+            local,
+            protocol_set,
+            BandwidthSink::new(),
+            Default::default(),
+        );
+        tokio::spawn(connection.start());
+
+        let NegotiatedConnection {
+            connection: mut remote_connection,
+            control: mut remote_control,
+            ..
+        } = remote;
+        let (inbound_tx, mut inbound_rx) = tokio::sync::mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            while let Some(Ok(stream)) = remote_connection.next().await {
+                if inbound_tx.send(stream).is_err() {
+                    break;
+                }
+            }
+        });
+        let answer = |stream: crate::yamux::Stream| {
+            tokio::spawn(async move {
+                let _io = listener_select_proto(stream, vec!["/proto/1"]).await;
+                futures::future::pending::<()>().await
+            });
+        };
+
+        let mut open_substream = |substream_id: usize| {
+            let permit = handle.try_get_permit().unwrap();
+            handle
+                .open_substream(
+                    ProtocolName::from("/proto/1"),
+                    Vec::new(),
+                    SubstreamId::from(substream_id),
+                    permit,
+                    SubstreamKeepAlive::Yes,
+                )
+                .unwrap();
+        };
+
+        // The remote withholds the ACK of every stream until the local ACK backlog is full.
+        for substream_id in 0..MAX_ACK_BACKLOG {
+            open_substream(substream_id);
+            tokio::task::yield_now().await;
+        }
+        let mut withheld = Vec::new();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while withheld.len() < MAX_ACK_BACKLOG {
+                withheld.push(inbound_rx.recv().await.unwrap());
+            }
+        })
+        .await
+        .expect("streams to reach the remote");
+
+        open_substream(MAX_ACK_BACKLOG);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), inbound_rx.recv())
+                .await
+                .is_err(),
+            "open beyond the ACK backlog reached the remote",
+        );
+
+        withheld.into_iter().for_each(answer);
+        tokio::spawn(async move {
+            while let Some(stream) = inbound_rx.recv().await {
+                answer(stream);
+            }
+        });
+
+        let mut outbound = Vec::new();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while outbound.len() <= MAX_ACK_BACKLOG {
+                match protocol_rx.recv().await.unwrap() {
+                    InnerTransportEvent::SubstreamOpened { substream, .. } =>
+                        outbound.push(substream),
+                    event => panic!("unexpected event: {event:?}"),
+                }
+            }
+        })
+        .await
+        .expect("substreams to open");
+
+        // The connection still accepts inbound substreams.
+        let _io = tokio::time::timeout(Duration::from_secs(5), async {
+            let stream = remote_control.open_stream().await.unwrap();
+            dialer_select_proto(stream, vec!["/proto/1"], Version::V1).await.unwrap()
+        })
+        .await
+        .expect("inbound substream to negotiate");
+
+        match tokio::time::timeout(Duration::from_secs(5), protocol_rx.recv()).await {
+            Ok(Some(InnerTransportEvent::SubstreamOpened { direction, .. })) =>
+                assert_eq!(direction, Direction::Inbound),
+            event => panic!("unexpected event: {event:?}"),
+        }
+    }
 
     #[tokio::test]
     async fn multistream_select_not_supported_dialer() {
@@ -807,9 +1186,10 @@ mod tests {
             Arc::new(
                 TokioResolver::builder_with_config(
                     Default::default(),
-                    TokioConnectionProvider::default(),
+                    TokioRuntimeProvider::default(),
                 )
-                .build(),
+                .build()
+                .unwrap(),
             ),
         )
         .await
@@ -867,7 +1247,6 @@ mod tests {
             5,
             2,
             Duration::from_secs(10),
-            Duration::from_secs(10),
         )
         .await
         {
@@ -909,9 +1288,10 @@ mod tests {
             Arc::new(
                 TokioResolver::builder_with_config(
                     Default::default(),
-                    TokioConnectionProvider::default(),
+                    TokioRuntimeProvider::default(),
                 )
-                .build(),
+                .build()
+                .unwrap(),
             ),
         )
         .await
@@ -971,7 +1351,6 @@ mod tests {
             5,
             2,
             Duration::from_secs(10),
-            Duration::from_secs(10),
         )
         .await
         {
@@ -1018,7 +1397,6 @@ mod tests {
             5,
             2,
             Duration::from_secs(10),
-            Duration::from_secs(10),
         )
         .await
         {
@@ -1058,9 +1436,10 @@ mod tests {
             Arc::new(
                 TokioResolver::builder_with_config(
                     Default::default(),
-                    TokioConnectionProvider::default(),
+                    TokioRuntimeProvider::default(),
                 )
-                .build(),
+                .build()
+                .unwrap(),
             ),
         )
         .await
@@ -1111,9 +1490,10 @@ mod tests {
             Arc::new(
                 TokioResolver::builder_with_config(
                     Default::default(),
-                    TokioConnectionProvider::default(),
+                    TokioRuntimeProvider::default(),
                 )
-                .build(),
+                .build()
+                .unwrap(),
             ),
         )
         .await
@@ -1168,7 +1548,6 @@ mod tests {
             Default::default(),
             5,
             2,
-            Duration::from_secs(10),
             Duration::from_secs(10),
         )
         .await
@@ -1233,7 +1612,6 @@ mod tests {
             5,
             2,
             Duration::from_secs(10),
-            Duration::from_secs(10),
         )
         .await
         {
@@ -1291,9 +1669,10 @@ mod tests {
             Arc::new(
                 TokioResolver::builder_with_config(
                     Default::default(),
-                    TokioConnectionProvider::default(),
+                    TokioRuntimeProvider::default(),
                 )
-                .build(),
+                .build()
+                .unwrap(),
             ),
         )
         .await
@@ -1371,7 +1750,6 @@ mod tests {
             5,
             2,
             Duration::from_secs(10),
-            Duration::from_secs(10),
         )
         .await
         {
@@ -1426,9 +1804,10 @@ mod tests {
             Arc::new(
                 TokioResolver::builder_with_config(
                     Default::default(),
-                    TokioConnectionProvider::default(),
+                    TokioRuntimeProvider::default(),
                 )
-                .build(),
+                .build()
+                .unwrap(),
             ),
         )
         .await

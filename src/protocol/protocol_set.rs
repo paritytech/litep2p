@@ -20,10 +20,7 @@
 
 use crate::{
     codec::ProtocolCodec,
-    error::{Error, NegotiationError, SubstreamError},
-    multistream_select::{
-        NegotiationError as MultiStreamNegotiationError, ProtocolError as MultiStreamProtocolError,
-    },
+    error::SubstreamError,
     protocol::{
         connection::{ConnectionHandle, Permit},
         transport_service::SubstreamKeepAlive,
@@ -31,14 +28,14 @@ use crate::{
     },
     substream::Substream,
     transport::{
-        manager::{ProtocolContext, TransportManagerEvent},
+        manager::{InboundProtocol, ProtocolRegistry, TransportManagerEvent},
         Endpoint,
     },
     types::{protocol::ProtocolName, ConnectionId, SubstreamId},
     PeerId,
 };
 
-use futures::{stream::FuturesUnordered, Stream, StreamExt};
+use futures::Stream;
 use multiaddr::Multiaddr;
 use tokio::sync::mpsc::{channel, Receiver, Sender};
 
@@ -226,17 +223,26 @@ pub enum ProtocolCommand {
 /// Each connection gets a copy of [`ProtocolSet`] which allows it to interact
 /// directly with installed protocols.
 pub struct ProtocolSet {
-    /// Installed protocols, indexed by main protocol name.
-    pub(crate) protocols: HashMap<ProtocolName, ProtocolContext>,
+    /// Installed protocols, shared with the transport manager and other connections.
+    protocols: ProtocolRegistry,
+
+    /// TX channel for reporting the closed connection to the transport manager.
     mgr_tx: Sender<TransportManagerEvent>,
+
+    /// Handle given to protocols for opening substreams over this connection.
     connection: ConnectionHandle,
+
+    /// RX channel for commands sent by protocols over `connection`.
     rx: Receiver<ProtocolCommand>,
+
+    /// Counter shared by all connections for allocating substream IDs.
     #[allow(unused)]
     next_substream_id: Arc<AtomicUsize>,
-    /// Mapping `fallback_name` -> `main_name`.
-    fallback_names: HashMap<ProtocolName, ProtocolName>,
-    /// Connection keep-alive settings for both main & fallback protocol names.
-    keep_alives: HashMap<ProtocolName, SubstreamKeepAlive>,
+
+    /// Whether the connection was reported as established and not yet as closed.
+    ///
+    /// If set on drop, the connection is removed from `protocols`.
+    established: bool,
 }
 
 impl ProtocolSet {
@@ -244,47 +250,17 @@ impl ProtocolSet {
         connection_id: ConnectionId,
         mgr_tx: Sender<TransportManagerEvent>,
         next_substream_id: Arc<AtomicUsize>,
-        protocols: HashMap<ProtocolName, ProtocolContext>,
+        protocols: ProtocolRegistry,
     ) -> Self {
         let (tx, rx) = channel(256);
-
-        let fallback_names = protocols
-            .iter()
-            .flat_map(|(protocol, context)| {
-                context
-                    .fallback_names
-                    .iter()
-                    .map(|fallback| (fallback.clone(), protocol.clone()))
-                    .collect::<HashMap<_, _>>()
-            })
-            .collect::<HashMap<_, _>>();
-
-        let main_keep_alives = protocols
-            .iter()
-            .map(|(name, context)| (name.clone(), context.keep_alive))
-            .collect::<Vec<_>>();
-        let fallback_keep_alives = fallback_names
-            .iter()
-            .map(|(fallback, main)| {
-                (
-                    fallback.clone(),
-                    protocols
-                        .get(main)
-                        .expect("all main protocols are present due to construction above; qed")
-                        .keep_alive,
-                )
-            })
-            .collect::<Vec<_>>();
-        let keep_alives = main_keep_alives.into_iter().chain(fallback_keep_alives).collect();
 
         ProtocolSet {
             rx,
             mgr_tx,
             protocols,
             next_substream_id,
-            fallback_names,
-            keep_alives,
             connection: ConnectionHandle::new(connection_id, tx),
+            established: false,
         }
     }
 
@@ -299,71 +275,56 @@ impl ProtocolSet {
         SubstreamId::from(self.next_substream_id.fetch_add(1usize, Ordering::Relaxed))
     }
 
-    /// Get the list of all supported protocols.
-    #[cfg(test)]
-    pub fn protocols(&self) -> Vec<ProtocolName> {
-        self.protocols
-            .keys()
-            .cloned()
-            .chain(self.fallback_names.keys().cloned())
-            .collect()
-    }
-
     /// Get the list of all supported protocols with corresponding keep-alive settings.
-    pub fn protocols_with_keep_alives(&self) -> HashMap<ProtocolName, SubstreamKeepAlive> {
-        self.keep_alives.clone()
+    pub fn protocols_with_keep_alives(&self) -> Arc<HashMap<ProtocolName, SubstreamKeepAlive>> {
+        self.protocols.keep_alives()
     }
 
     /// Report to `protocol` that substream was opened for `peer`.
+    ///
+    /// `substream` builds the substream with the codec of the protocol it's reported to and, if
+    /// that protocol keeps connections alive, the permit to hold for the substream's lifetime.
     pub async fn report_substream_open(
         &mut self,
         peer: PeerId,
         protocol: ProtocolName,
         direction: Direction,
-        substream: Substream,
+        substream: impl FnOnce(ProtocolCodec, Option<Permit>) -> Substream,
         opening_permit: Permit,
     ) -> Result<(), SubstreamError> {
         tracing::debug!(target: LOG_TARGET, %protocol, ?peer, ?direction, "substream opened");
 
-        let (protocol, fallback) = match self.fallback_names.get(&protocol) {
-            Some(main_protocol) => (main_protocol.clone(), Some(protocol)),
-            None => (protocol, None),
+        let Some((main_protocol, protocol_context)) = self.protocols.get(&protocol) else {
+            tracing::debug!(target: LOG_TARGET, %protocol, ?peer, "protocol unregistered, dropping substream");
+            return Ok(());
         };
 
-        let Some(protocol_context) = self.protocols.get(&protocol) else {
-            return Err(NegotiationError::MultistreamSelectError(
-                MultiStreamNegotiationError::ProtocolError(
-                    MultiStreamProtocolError::ProtocolNotSupported,
-                ),
-            )
-            .into());
-        };
+        // The holder of the name may have changed to a client-mode protocol during negotiation.
+        if direction == Direction::Inbound && protocol_context.inbound == InboundProtocol::Deny {
+            tracing::debug!(target: LOG_TARGET, %protocol, ?peer, "inbound denied, dropping substream");
+            return Ok(());
+        }
 
+        let lifetime_permit = protocol_context.keep_alive.then(|| opening_permit.clone());
         let event = InnerTransportEvent::SubstreamOpened {
             peer,
-            protocol: protocol.clone(),
-            fallback,
+            fallback: (main_protocol != protocol).then_some(protocol),
+            protocol: main_protocol,
             direction,
-            substream,
+            substream: substream(protocol_context.codec, lifetime_permit),
             connection_id: *self.connection.connection_id(),
             opening_permit,
         };
 
-        protocol_context
-            .tx
-            .send(event)
-            .await
-            .map_err(|_| SubstreamError::ConnectionClosed)
+        let _ = protocol_context.tx.send(event).await;
+
+        Ok(())
     }
 
-    /// Get codec used by the protocol.
-    pub fn protocol_codec(&self, protocol: &ProtocolName) -> ProtocolCodec {
-        // NOTE: `protocol` must exist in `self.protocol` as it was negotiated
-        // using the protocols from this set
-        self.protocols
-            .get(self.fallback_names.get(protocol).map_or(protocol, |protocol| protocol))
-            .expect("protocol to exist")
-            .codec
+    /// Get codec used by the protocol, if it's registered.
+    #[cfg(any(test, feature = "fuzz"))]
+    pub fn protocol_codec(&self, protocol: &ProtocolName) -> Option<ProtocolCodec> {
+        self.protocols.get(protocol).map(|(_, context)| context.codec)
     }
 
     /// Report to `protocol` that connection failed to open substream for `peer`.
@@ -381,50 +342,46 @@ impl ProtocolSet {
             "failed to open substream",
         );
 
-        self.protocols
-            .get_mut(&protocol)
-            .ok_or(Error::ProtocolNotSupported(protocol.to_string()))?
-            .tx
-            .send(InnerTransportEvent::SubstreamOpenFailure { substream, error })
-            .await
-            .map_err(From::from)
-    }
-
-    /// Report to protocols that a connection was established.
-    pub(crate) async fn report_connection_established(
-        &mut self,
-        peer: PeerId,
-        endpoint: Endpoint,
-    ) -> crate::Result<()> {
-        let connection_handle = self.connection.downgrade();
-        let mut futures = self
-            .protocols
-            .values()
-            .map(|sender| {
-                let endpoint = endpoint.clone();
-                let connection_handle = connection_handle.clone();
-
-                async move {
-                    sender
-                        .tx
-                        .send(InnerTransportEvent::ConnectionEstablished {
-                            peer,
-                            connection: endpoint.connection_id(),
-                            endpoint,
-                            sender: connection_handle,
-                        })
-                        .await
-                }
-            })
-            .collect::<FuturesUnordered<_>>();
-
-        while !futures.is_empty() {
-            if let Some(Err(error)) = futures.next().await {
-                return Err(error.into());
-            }
+        if let Some((_, context)) = self.protocols.get(&protocol) {
+            let _ = context
+                .tx
+                .send(InnerTransportEvent::SubstreamOpenFailure { substream, error })
+                .await;
         }
 
         Ok(())
+    }
+
+    async fn report_to(
+        protocols: Vec<(ProtocolName, Sender<InnerTransportEvent>)>,
+        event: impl Fn() -> InnerTransportEvent,
+    ) {
+        let futures = protocols.into_iter().map(|(_, tx)| {
+            let event = event();
+            async move {
+                let _ = tx.send(event).await;
+            }
+        });
+
+        futures::future::join_all(futures).await;
+    }
+
+    /// Report to protocols that a connection was established.
+    pub(crate) async fn report_connection_established(&mut self, peer: PeerId, endpoint: Endpoint) {
+        let connection_handle = self.connection.downgrade();
+        // protocols registered later get the downgraded handle, so it doesn't keep the connection
+        // open
+        let protocols =
+            self.protocols.add_connection(peer, endpoint.clone(), self.connection.clone());
+        self.established = true;
+
+        Self::report_to(protocols, || InnerTransportEvent::ConnectionEstablished {
+            peer,
+            connection: endpoint.connection_id(),
+            endpoint: endpoint.clone(),
+            sender: connection_handle.clone(),
+        })
+        .await;
     }
 
     /// Report to protocols that a connection was closed.
@@ -433,39 +390,14 @@ impl ProtocolSet {
         peer: PeerId,
         connection_id: ConnectionId,
     ) -> crate::Result<()> {
-        let mut futures = self
-            .protocols
-            .iter()
-            .map(|(protocol, sender)| async move {
-                sender
-                    .tx
-                    .send(InnerTransportEvent::ConnectionClosed {
-                        peer,
-                        connection: connection_id,
-                    })
-                    .await
-                    .inspect_err(|err| {
-                        tracing::debug!(
-                            target: LOG_TARGET,
-                            %protocol,
-                            ?peer,
-                            ?connection_id,
-                            ?err,
-                            "failed to report connection closed to protocol",
-                        );
-                    })
-            })
-            .collect::<FuturesUnordered<_>>();
-
-        // Capture the first error that occurs while reporting to protocols.
-        let mut protocol_error = None;
-        while !futures.is_empty() {
-            if let Some(Err(err)) = futures.next().await {
-                if protocol_error.is_none() {
-                    protocol_error = Some(err.into());
-                }
+        self.established = false;
+        Self::report_to(self.protocols.remove_connection(connection_id), || {
+            InnerTransportEvent::ConnectionClosed {
+                peer,
+                connection: connection_id,
             }
-        }
+        })
+        .await;
 
         // Ensure the manager receives the connection closed event. Otherwise, the
         // manager will think the connection is still open, while the underlying
@@ -475,12 +407,16 @@ impl ProtocolSet {
                 peer,
                 connection: connection_id,
             })
-            .await?;
+            .await
+            .map_err(From::from)
+    }
+}
 
-        // If any protocol report failed, return that error now
-        match protocol_error {
-            Some(e) => Err(e),
-            None => Ok(()),
+impl Drop for ProtocolSet {
+    fn drop(&mut self) {
+        // the connection ended without reporting the close, e.g. its task panicked
+        if self.established {
+            self.protocols.remove_connection(*self.connection.connection_id());
         }
     }
 }
@@ -496,7 +432,7 @@ impl Stream for ProtocolSet {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::mock::substream::MockSubstream;
+    use crate::{mock::substream::MockSubstream, transport::manager::ProtocolContext};
     use std::collections::HashSet;
 
     #[tokio::test]
@@ -518,19 +454,24 @@ mod tests {
                         ProtocolName::from("/notif/1/fallback/2"),
                     ],
                     keep_alive: SubstreamKeepAlive::Yes,
+                    inbound: InboundProtocol::Accept,
                 },
-            )]),
+            )])
+            .into(),
         );
 
-        let expected_protocols = HashSet::from([
-            ProtocolName::from("/notif/1"),
-            ProtocolName::from("/notif/1/fallback/1"),
-            ProtocolName::from("/notif/1/fallback/2"),
-        ]);
-
-        for protocol in protocol_set.protocols().iter() {
-            assert!(expected_protocols.contains(protocol));
-        }
+        assert_eq!(
+            protocol_set
+                .protocols_with_keep_alives()
+                .keys()
+                .cloned()
+                .collect::<HashSet<_>>(),
+            HashSet::from([
+                ProtocolName::from("/notif/1"),
+                ProtocolName::from("/notif/1/fallback/1"),
+                ProtocolName::from("/notif/1/fallback/2"),
+            ]),
+        );
 
         let permit = protocol_set.try_get_permit().unwrap();
         protocol_set
@@ -538,15 +479,73 @@ mod tests {
                 PeerId::random(),
                 ProtocolName::from("/notif/1/fallback/2"),
                 Direction::Inbound,
-                Substream::new_mock(
-                    PeerId::random(),
-                    SubstreamId::from(0usize),
-                    Box::new(MockSubstream::new()),
-                ),
+                |_, _| {
+                    Substream::new_mock(
+                        PeerId::random(),
+                        SubstreamId::from(0usize),
+                        Box::new(MockSubstream::new()),
+                    )
+                },
                 permit,
             )
             .await
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn inbound_negotiation_denied() {
+        let (tx, _rx) = channel(64);
+        let (tx1, _rx1) = channel(64);
+        let (tx2, _rx2) = channel(64);
+
+        let protocol_set = ProtocolSet::new(
+            ConnectionId::from(0usize),
+            tx,
+            Default::default(),
+            HashMap::from_iter([
+                (
+                    ProtocolName::from("/kad/1"),
+                    ProtocolContext {
+                        tx: tx1,
+                        codec: ProtocolCodec::UnsignedVarint(None),
+                        fallback_names: vec![ProtocolName::from("/kad/1/fallback")],
+                        keep_alive: SubstreamKeepAlive::Yes,
+                        inbound: InboundProtocol::Deny,
+                    },
+                ),
+                (
+                    ProtocolName::from("/notif/1"),
+                    ProtocolContext {
+                        tx: tx2,
+                        codec: ProtocolCodec::Identity(32),
+                        fallback_names: vec![ProtocolName::from("/notif/1/fallback")],
+                        keep_alive: SubstreamKeepAlive::Yes,
+                        inbound: InboundProtocol::Accept,
+                    },
+                ),
+            ])
+            .into(),
+        );
+
+        // the denied protocol and its fallback are not offered to remote peers, which makes
+        // `multistream-select` reject them on inbound substreams
+        assert_eq!(
+            protocol_set
+                .protocols_with_keep_alives()
+                .keys()
+                .cloned()
+                .collect::<HashSet<_>>(),
+            HashSet::from([
+                ProtocolName::from("/notif/1"),
+                ProtocolName::from("/notif/1/fallback"),
+            ]),
+        );
+
+        // the protocol is still installed so that it can open outbound substreams
+        assert!(std::matches!(
+            protocol_set.protocol_codec(&ProtocolName::from("/kad/1/fallback")),
+            Some(ProtocolCodec::UnsignedVarint(None))
+        ));
     }
 
     #[tokio::test]
@@ -568,8 +567,10 @@ mod tests {
                         ProtocolName::from("/notif/1/fallback/2"),
                     ],
                     keep_alive: SubstreamKeepAlive::Yes,
+                    inbound: InboundProtocol::Accept,
                 },
-            )]),
+            )])
+            .into(),
         );
 
         let permit = protocol_set.try_get_permit().unwrap();
@@ -578,11 +579,13 @@ mod tests {
                 PeerId::random(),
                 ProtocolName::from("/notif/1"),
                 Direction::Inbound,
-                Substream::new_mock(
-                    PeerId::random(),
-                    SubstreamId::from(0usize),
-                    Box::new(MockSubstream::new()),
-                ),
+                |_, _| {
+                    Substream::new_mock(
+                        PeerId::random(),
+                        SubstreamId::from(0usize),
+                        Box::new(MockSubstream::new()),
+                    )
+                },
                 permit,
             )
             .await
@@ -618,8 +621,10 @@ mod tests {
                         ProtocolName::from("/notif/1/fallback/2"),
                     ],
                     keep_alive: SubstreamKeepAlive::Yes,
+                    inbound: InboundProtocol::Accept,
                 },
-            )]),
+            )])
+            .into(),
         );
 
         let permit = protocol_set.try_get_permit().unwrap();
@@ -628,11 +633,13 @@ mod tests {
                 PeerId::random(),
                 ProtocolName::from("/notif/1/fallback/2"),
                 Direction::Inbound,
-                Substream::new_mock(
-                    PeerId::random(),
-                    SubstreamId::from(0usize),
-                    Box::new(MockSubstream::new()),
-                ),
+                |_, _| {
+                    Substream::new_mock(
+                        PeerId::random(),
+                        SubstreamId::from(0usize),
+                        Box::new(MockSubstream::new()),
+                    )
+                },
                 permit,
             )
             .await
@@ -647,5 +654,480 @@ mod tests {
             }
             _ => panic!("invalid event received"),
         }
+    }
+
+    #[tokio::test]
+    async fn connection_established_with_closed_protocol() {
+        let (tx, _rx) = channel(64);
+        let (tx1, rx1) = channel(64);
+        let (tx2, mut rx2) = channel(64);
+
+        let mut protocol_set = ProtocolSet::new(
+            ConnectionId::from(0usize),
+            tx,
+            Default::default(),
+            HashMap::from_iter([
+                (
+                    ProtocolName::from("/notif/1"),
+                    ProtocolContext {
+                        tx: tx1,
+                        codec: ProtocolCodec::Identity(32),
+                        fallback_names: Vec::new(),
+                        keep_alive: SubstreamKeepAlive::Yes,
+                        inbound: InboundProtocol::Accept,
+                    },
+                ),
+                (
+                    ProtocolName::from("/notif/2"),
+                    ProtocolContext {
+                        tx: tx2,
+                        codec: ProtocolCodec::Identity(32),
+                        fallback_names: Vec::new(),
+                        keep_alive: SubstreamKeepAlive::Yes,
+                        inbound: InboundProtocol::Accept,
+                    },
+                ),
+            ])
+            .into(),
+        );
+        drop(rx1);
+
+        protocol_set
+            .report_connection_established(
+                PeerId::random(),
+                Endpoint::dialer(Multiaddr::empty(), ConnectionId::from(0usize)),
+            )
+            .await;
+
+        let handle = match rx2.recv().await.unwrap() {
+            InnerTransportEvent::ConnectionEstablished { sender, .. } => sender,
+            event => panic!("invalid event received: {event:?}"),
+        };
+        assert!(protocol_set.try_get_permit().is_some());
+
+        drop(handle);
+        assert!(protocol_set.try_get_permit().is_none());
+    }
+
+    #[tokio::test]
+    async fn substream_open_with_closed_protocol() {
+        let (tx, _rx) = channel(64);
+        let (tx1, rx1) = channel(64);
+
+        let mut protocol_set = ProtocolSet::new(
+            ConnectionId::from(0usize),
+            tx,
+            Default::default(),
+            HashMap::from_iter([(
+                ProtocolName::from("/notif/1"),
+                ProtocolContext {
+                    tx: tx1,
+                    codec: ProtocolCodec::Identity(32),
+                    fallback_names: vec![ProtocolName::from("/notif/1/fallback")],
+                    keep_alive: SubstreamKeepAlive::Yes,
+                    inbound: InboundProtocol::Accept,
+                },
+            )])
+            .into(),
+        );
+        drop(rx1);
+
+        let handle = protocol_set.connection.downgrade();
+        let permit = protocol_set.try_get_permit().unwrap();
+        drop(handle);
+
+        protocol_set
+            .report_substream_open(
+                PeerId::random(),
+                ProtocolName::from("/notif/1"),
+                Direction::Inbound,
+                |_, _| {
+                    Substream::new_mock(
+                        PeerId::random(),
+                        SubstreamId::from(0usize),
+                        Box::new(MockSubstream::new()),
+                    )
+                },
+                permit,
+            )
+            .await
+            .unwrap();
+
+        assert!(protocol_set.try_get_permit().is_none());
+    }
+
+    #[tokio::test]
+    async fn substream_open_failure_with_closed_protocol() {
+        let (tx, _rx) = channel(64);
+        let (tx1, rx1) = channel(64);
+
+        let mut protocol_set = ProtocolSet::new(
+            ConnectionId::from(0usize),
+            tx,
+            Default::default(),
+            HashMap::from_iter([(
+                ProtocolName::from("/notif/1"),
+                ProtocolContext {
+                    tx: tx1,
+                    codec: ProtocolCodec::Identity(32),
+                    fallback_names: Vec::new(),
+                    keep_alive: SubstreamKeepAlive::Yes,
+                    inbound: InboundProtocol::Accept,
+                },
+            )])
+            .into(),
+        );
+        drop(rx1);
+
+        protocol_set
+            .report_substream_open_failure(
+                ProtocolName::from("/notif/1"),
+                SubstreamId::from(0usize),
+                SubstreamError::ConnectionClosed,
+            )
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn connection_closed_with_closed_protocol() {
+        let (tx, mut rx) = channel(64);
+        let (tx1, rx1) = channel(64);
+
+        let mut protocol_set = ProtocolSet::new(
+            ConnectionId::from(0usize),
+            tx,
+            Default::default(),
+            HashMap::from_iter([(
+                ProtocolName::from("/notif/1"),
+                ProtocolContext {
+                    tx: tx1,
+                    codec: ProtocolCodec::Identity(32),
+                    fallback_names: Vec::new(),
+                    keep_alive: SubstreamKeepAlive::Yes,
+                    inbound: InboundProtocol::Accept,
+                },
+            )])
+            .into(),
+        );
+        drop(rx1);
+
+        protocol_set
+            .report_connection_closed(PeerId::random(), ConnectionId::from(0usize))
+            .await
+            .unwrap();
+
+        assert!(std::matches!(
+            rx.try_recv(),
+            Ok(TransportManagerEvent::ConnectionClosed { .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn unregistered_protocol_is_dropped() {
+        let (tx, _rx) = channel(64);
+        let (tx1, mut rx1) = channel(64);
+        let protocol = ProtocolName::from("/notif/1");
+        let registry = ProtocolRegistry::from(HashMap::from_iter([(
+            protocol.clone(),
+            ProtocolContext {
+                tx: tx1.clone(),
+                codec: ProtocolCodec::Identity(32),
+                fallback_names: Vec::new(),
+                keep_alive: SubstreamKeepAlive::Yes,
+                inbound: InboundProtocol::Accept,
+            },
+        )]));
+
+        let mut protocol_set = ProtocolSet::new(
+            ConnectionId::from(0usize),
+            tx,
+            Default::default(),
+            registry.clone(),
+        );
+        assert!(registry.remove(&protocol, &tx1));
+
+        assert!(protocol_set.protocols_with_keep_alives().is_empty());
+        assert!(protocol_set.protocol_codec(&protocol).is_none());
+
+        let permit = protocol_set.try_get_permit().unwrap();
+        protocol_set
+            .report_substream_open(
+                PeerId::random(),
+                protocol,
+                Direction::Inbound,
+                |_, _| {
+                    Substream::new_mock(
+                        PeerId::random(),
+                        SubstreamId::from(0usize),
+                        Box::new(MockSubstream::new()),
+                    )
+                },
+                permit,
+            )
+            .await
+            .unwrap();
+        assert!(rx1.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn open_failure_of_unregistered_protocol_is_dropped() {
+        let (tx, _rx) = channel(64);
+        let (tx1, mut rx1) = channel(64);
+        let protocol = ProtocolName::from("/notif/1");
+        let registry = ProtocolRegistry::from(HashMap::from_iter([(
+            protocol.clone(),
+            ProtocolContext {
+                tx: tx1.clone(),
+                codec: ProtocolCodec::Identity(32),
+                fallback_names: Vec::new(),
+                keep_alive: SubstreamKeepAlive::Yes,
+                inbound: InboundProtocol::Accept,
+            },
+        )]));
+
+        let mut protocol_set = ProtocolSet::new(
+            ConnectionId::from(0usize),
+            tx,
+            Default::default(),
+            registry.clone(),
+        );
+        assert!(registry.remove(&protocol, &tx1));
+
+        protocol_set
+            .report_substream_open_failure(
+                protocol,
+                SubstreamId::from(0usize),
+                SubstreamError::ConnectionClosed,
+            )
+            .await
+            .unwrap();
+        assert!(rx1.try_recv().is_err());
+    }
+
+    async fn yamux_pair() -> (crate::yamux::Stream, crate::yamux::Stream) {
+        use futures::future::poll_fn;
+
+        let (client_io, server_io) = futures_ringbuf::Endpoint::pair(1 << 16, 1 << 16);
+        let mut client = crate::yamux::Connection::new(
+            client_io,
+            crate::yamux::Config::default(),
+            crate::yamux::Mode::Client,
+        );
+        let mut server = crate::yamux::Connection::new(
+            server_io,
+            crate::yamux::Config::default(),
+            crate::yamux::Mode::Server,
+        );
+        let outbound = poll_fn(|cx| client.poll_new_outbound(cx)).await.unwrap();
+        tokio::spawn(
+            async move { while poll_fn(|cx| client.poll_next_inbound(cx)).await.is_some() {} },
+        );
+        let (inbound_tx, inbound_rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let _ = inbound_tx.send(poll_fn(|cx| server.poll_next_inbound(cx)).await);
+            while poll_fn(|cx| server.poll_next_inbound(cx)).await.is_some() {}
+        });
+
+        let mut outbound = outbound;
+        futures::AsyncWriteExt::write_all(&mut outbound, b"x").await.unwrap();
+        let mut inbound = inbound_rx.await.unwrap().unwrap().unwrap();
+        let mut byte = [0u8; 1];
+        futures::AsyncReadExt::read_exact(&mut inbound, &mut byte).await.unwrap();
+
+        (outbound, inbound)
+    }
+
+    fn tcp_substream(stream: crate::yamux::Stream, codec: ProtocolCodec) -> Substream {
+        Substream::new_tcp(
+            PeerId::random(),
+            SubstreamId::from(0usize),
+            crate::transport::tcp::Substream::new(
+                tokio_util::compat::FuturesAsyncReadCompatExt::compat(stream),
+                crate::BandwidthSink::new(),
+                None,
+            ),
+            codec,
+        )
+    }
+
+    fn protocol_context(tx: Sender<InnerTransportEvent>, codec: ProtocolCodec) -> ProtocolContext {
+        ProtocolContext {
+            tx,
+            codec,
+            fallback_names: Vec::new(),
+            keep_alive: SubstreamKeepAlive::Yes,
+            inbound: InboundProtocol::Accept,
+        }
+    }
+
+    // Service A is dropped and service B registers the same name while the connection reports a
+    // substream negotiated for A.
+    #[tokio::test]
+    async fn reregistered_protocol_gets_substream_with_its_codec() {
+        use futures::StreamExt;
+
+        let (tx, _rx) = channel(64);
+        let (tx_a, _rx_a) = channel(64);
+        let (tx_b, mut rx_b) = channel(64);
+        let protocol = ProtocolName::from("/notif/1");
+        let registry = ProtocolRegistry::from(HashMap::from_iter([(
+            protocol.clone(),
+            protocol_context(tx_a.clone(), ProtocolCodec::Identity(32)),
+        )]));
+        let mut protocol_set = ProtocolSet::new(
+            ConnectionId::from(0usize),
+            tx,
+            Default::default(),
+            registry.clone(),
+        );
+        let (outbound, inbound) = yamux_pair().await;
+
+        assert!(registry.remove(&protocol, &tx_a));
+        registry.insert(
+            protocol.clone(),
+            protocol_context(tx_b, ProtocolCodec::UnsignedVarint(Some(64))),
+        );
+
+        let permit = protocol_set.try_get_permit().unwrap();
+        protocol_set
+            .report_substream_open(
+                PeerId::random(),
+                protocol,
+                Direction::Inbound,
+                |codec, _| tcp_substream(outbound, codec),
+                permit,
+            )
+            .await
+            .unwrap();
+
+        let Ok(InnerTransportEvent::SubstreamOpened { mut substream, .. }) = rx_b.try_recv() else {
+            panic!("service B didn't receive the substream");
+        };
+        futures::SinkExt::send(&mut substream, bytes::Bytes::from_static(b"hello"))
+            .await
+            .unwrap();
+
+        let mut remote = tcp_substream(inbound, ProtocolCodec::UnsignedVarint(Some(64)));
+        assert_eq!(remote.next().await.unwrap().unwrap(), &b"hello"[..]);
+    }
+
+    #[tokio::test]
+    async fn inbound_substream_not_delivered_to_reregistered_deny_protocol() {
+        let (tx, _rx) = channel(64);
+        let (tx_a, _rx_a) = channel(64);
+        let (tx_b, mut rx_b) = channel(64);
+        let protocol = ProtocolName::from("/kad/1");
+        let registry = ProtocolRegistry::from(HashMap::from_iter([(
+            protocol.clone(),
+            protocol_context(tx_a.clone(), ProtocolCodec::UnsignedVarint(None)),
+        )]));
+        let mut protocol_set = ProtocolSet::new(
+            ConnectionId::from(0usize),
+            tx,
+            Default::default(),
+            registry.clone(),
+        );
+
+        assert!(registry.remove(&protocol, &tx_a));
+        registry.insert(
+            protocol.clone(),
+            ProtocolContext {
+                inbound: InboundProtocol::Deny,
+                ..protocol_context(tx_b, ProtocolCodec::UnsignedVarint(None))
+            },
+        );
+
+        for direction in [
+            Direction::Inbound,
+            Direction::Outbound(SubstreamId::from(1usize)),
+        ] {
+            let permit = protocol_set.try_get_permit().unwrap();
+            protocol_set
+                .report_substream_open(
+                    PeerId::random(),
+                    protocol.clone(),
+                    direction,
+                    |_, _| {
+                        Substream::new_mock(
+                            PeerId::random(),
+                            SubstreamId::from(0usize),
+                            Box::new(MockSubstream::new()),
+                        )
+                    },
+                    permit,
+                )
+                .await
+                .unwrap();
+        }
+
+        assert!(std::matches!(
+            rx_b.try_recv(),
+            Ok(InnerTransportEvent::SubstreamOpened {
+                direction: Direction::Outbound(_),
+                ..
+            })
+        ));
+        assert!(rx_b.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn connection_dropped_without_close_is_not_reported_to_later_protocols() {
+        let registry = ProtocolRegistry::default();
+        let connection_id = ConnectionId::from(0usize);
+        let mut protocol_set = ProtocolSet::new(
+            connection_id,
+            channel(64).0,
+            Default::default(),
+            registry.clone(),
+        );
+        protocol_set
+            .report_connection_established(
+                PeerId::random(),
+                Endpoint::listener(Multiaddr::empty(), connection_id),
+            )
+            .await;
+
+        let (tx1, _rx1) = channel(64);
+        let context = protocol_context(tx1, ProtocolCodec::UnsignedVarint(None));
+        assert_eq!(
+            registry.insert(ProtocolName::from("/notif/1"), context).len(),
+            1
+        );
+
+        drop(protocol_set);
+        let (tx2, _rx2) = channel(64);
+        let context = protocol_context(tx2, ProtocolCodec::UnsignedVarint(None));
+        assert!(registry.insert(ProtocolName::from("/notif/2"), context).is_empty());
+    }
+
+    #[tokio::test]
+    async fn later_protocols_get_connections_in_the_order_they_were_established() {
+        let registry = ProtocolRegistry::default();
+        let mut protocol_sets = Vec::new();
+        for id in [5usize, 3, 7, 1, 6, 2, 4, 0].map(ConnectionId::from) {
+            let mut protocol_set =
+                ProtocolSet::new(id, channel(64).0, Default::default(), registry.clone());
+            protocol_set
+                .report_connection_established(
+                    PeerId::random(),
+                    Endpoint::listener(Multiaddr::empty(), id),
+                )
+                .await;
+            protocol_sets.push(protocol_set);
+        }
+        protocol_sets.remove(2);
+
+        let (tx, _rx) = channel(64);
+        let context = protocol_context(tx, ProtocolCodec::UnsignedVarint(None));
+        let connections: Vec<_> = registry
+            .insert(ProtocolName::from("/notif/1"), context)
+            .into_iter()
+            .map(|(_, endpoint, _)| endpoint.connection_id())
+            .collect();
+        assert_eq!(
+            connections,
+            [5usize, 3, 1, 6, 2, 4, 0].map(ConnectionId::from)
+        );
     }
 }

@@ -5,6 +5,198 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.18.0] - 2026-12-04
+
+This release includes multiple security fixes, hardening the WebRTC transport in particular. It is a semver-breaking release due to the removal of `TransportService::unregister_protocol()` (protocols are now unregistered automatically when `TransportService` is dropped) and the new public field `connection_open_timeout` in `transport::webrtc::config::Config`. Concurrent inbound connection openings are now limited to 256 per transport by default, configurable via `ConnectionLimitsConfig::max_pending_incoming_connections()`.
+
+### Changed
+
+- webrtc/connection: Cap the number of channels per connection  ([#716](https://github.com/paritytech/litep2p/pull/716))
+- get_providers: Merge providers by peer and bound their addresses  ([#710](https://github.com/paritytech/litep2p/pull/710))
+- transports: Limit concurrent inbound openings  ([#702](https://github.com/paritytech/litep2p/pull/702))
+- webrtc: Introduce connection opening deadline  ([#693](https://github.com/paritytech/litep2p/pull/693))
+- protocols: Unregister protocols when `TransportService` is dropped  ([#691](https://github.com/paritytech/litep2p/pull/691))
+
+### Fixed
+
+- kad/get_record: Ignore records for another key  ([#707](https://github.com/paritytech/litep2p/pull/707))
+- kad: Fail the query when a peer answers it with ADD_PROVIDER  ([#705](https://github.com/paritytech/litep2p/pull/705))
+- kad: Find node counts a timed-out peer once towards parallelism  ([#708](https://github.com/paritytech/litep2p/pull/708))
+- kad: Drop pending substreams of a disconnected peer  ([#709](https://github.com/paritytech/litep2p/pull/709))
+- webrtc: Contain `str0m` panics to a single connection  ([#703](https://github.com/paritytech/litep2p/pull/703))
+- kad: Stop `GET_PROVIDERS` and `GET_VALUE` once the closest peers have responded  ([#711](https://github.com/paritytech/litep2p/pull/711))
+- kad: Fail the query when a peer's response doesn't decode  ([#706](https://github.com/paritytech/litep2p/pull/706))
+- yamux/control: Keep driving the connection while an outbound open waits for ACKs  ([#694](https://github.com/paritytech/litep2p/pull/694))
+- kad/fix: Do not stall Kademlia event loop on remote events  ([#698](https://github.com/paritytech/litep2p/pull/698))
+- transport_service: Only clear the secondary connection when its ID matches  ([#696](https://github.com/paritytech/litep2p/pull/696))
+- kad: Fail PUT_VALUE and ADD_PROVIDER targets whose substream can't be opened  ([#700](https://github.com/paritytech/litep2p/pull/700))
+- kad: Deduplicate target peers of `put_record_to_peers`  ([#701](https://github.com/paritytech/litep2p/pull/701))
+- kad: Track substreams opened after dialing a peer  ([#699](https://github.com/paritytech/litep2p/pull/699))
+- req_resp: Don't block protocol on stream closing  ([#689](https://github.com/paritytech/litep2p/pull/689))
+- request_response: Time out reading inbound requests  ([#683](https://github.com/paritytech/litep2p/pull/683))
+
+## [0.17.0] - 2026-11-04
+
+This release improves WebRTC and WebSocket transport stability and lays the groundwork for dynamically joining Kademlia DHTs. It also introduces the necessary address filtering to exclude non-global addresses from the DHT, which makes this a semver-breaking release.
+
+### Added
+
+- kad: Add `global_addresses_only` option  ([#668](https://github.com/paritytech/litep2p/pull/668))
+- fuzz: Add WebRTC harnesses  ([#659](https://github.com/paritytech/litep2p/pull/659))
+
+### Changed
+
+- deps: Bump dependencies to latest versions  ([#677](https://github.com/paritytech/litep2p/pull/677))
+
+### Fixed
+
+- webrtc: Close the channel on an invalid frame instead of buffering forever  ([#678](https://github.com/paritytech/litep2p/pull/678))
+- deps: Bump `str0m` to a version with `sctp-proto` fix  ([#680](https://github.com/paritytech/litep2p/pull/680))
+- websocket/stream: Improve connection stability by accepting control frames  ([#681](https://github.com/paritytech/litep2p/pull/681))
+- protocol_set: Don't fail connections when a protocol is gone  ([#672](https://github.com/paritytech/litep2p/pull/672))
+- addresses: Only evict strictly worse addresses  ([#679](https://github.com/paritytech/litep2p/pull/679))
+- substream: Apply backpressure when the remote stops reading  ([#673](https://github.com/paritytech/litep2p/pull/673))
+
+## [0.16.0] - 2026-10-01
+
+This release adds client-server mode to Kademlia. Light clients and DHT crawlers can now run without responding to queries and without being added to remote routing tables, so they no longer pollute the DHT.
+It also fixes a set of panics around local provider records: an active local registration can no longer be evicted or expired out of the memory store, and removing one no longer panics.
+
+Note that `KademliaEvent` is not `#[non_exhaustive]` and [#611](https://github.com/paritytech/litep2p/pull/611) adds a `PeersDiscovered` variant to it, so every exhaustive match over `KademliaEvent` needs a new arm to keep compiling.
+
+Note that `max_provider_keys` now applies separately to the provider keys of remote peers and to the keys this node provides itself, so a node can hold up to twice that many keys in total.
+
+### Added
+
+- kad: Implement client-server mode for Kademlia ([#611](https://github.com/paritytech/litep2p/pull/611))
+
+### Changed
+
+- kad: `KademliaEvent` gained a `PeersDiscovered` variant; the enum is not `#[non_exhaustive]`, so exhaustive matches over it must add an arm ([#611](https://github.com/paritytech/litep2p/pull/611))
+
+### Fixed
+
+- kad: Prevent local provider eviction, expiration, and removal panics; `max_provider_keys` now applies separately to remote provider keys and local registrations (up to 2× in total), and rejected registrations are reported ([#666](https://github.com/paritytech/litep2p/pull/666), [#665](https://github.com/paritytech/litep2p/issues/665))
+
+## [0.15.3] - 2026-09-29
+
+This release ensures upper-layer protocols are informed about closed connections and substreams that can no longer be opened.
+Errors in TCP, QUIC and WebSocket connections now always close the connection and report it as closed. Previously, a peer could look connected forever and could not be connected to again.
+When the primary connection to a peer closes and the secondary connection takes over, outbound substreams still opening over the closed connection are now reported as `SubstreamOpenFailure`, so requests sent over it fail with `RejectReason::ConnectionClosed` instead of hanging.
+
+### Fixed
+
+- Ensure we report connection closed to the upper layers ([#663](https://github.com/paritytech/litep2p/pull/663))
+- Report `SubstreamOpenFailure` when switching to secondary connection ([#664](https://github.com/paritytech/litep2p/pull/664))
+
+## [0.15.2] - 2026-09-04
+
+This is a security release.
+
+A remote host could send an oversized UDP datagram (possibly reassembled from IP fragments) to a WebRTC endpoint and crash the entire process. Datagrams larger than 2000 bytes are now dropped at ingress, pending a fix upstream in `str0m`. Only nodes with the WebRTC transport enabled are affected — upgrading is strongly recommended for all such deployments.
+
+### Fixed
+
+- webrtc: mitigate panic in `str0m` when handling oversized datagrams ([#661](https://github.com/paritytech/litep2p/pull/661))
+
+## [0.15.1] - 2026-08-26
+
+This release hardens the WebRTC transport.
+Substream teardown is now always driven and bounded under backpressure, fixing leaks when substreams are dropped.
+Substream open and write failures are reported to upper-layer protocols instead of leaving them hanging on substreams that will never open.
+Data channels are now ordered and reliable, and any datagram that isn't STUN or DTLS is dropped at ingress, rather than letting str0m reject it and tear down a live connection.
+Also bumps str0m to 0.23.1.
+
+### Changed
+
+- webrtc: use ordered & reliable data channels  ([#651](https://github.com/paritytech/litep2p/pull/651))
+
+### Fixed
+
+- webrtc: report failure when write_pending tears down `OutboundOpening`  ([#658](https://github.com/paritytech/litep2p/pull/658))
+- webrtc: bound teardown of dropped substreams under backpressure  ([#657](https://github.com/paritytech/litep2p/pull/657))
+- webrtc: don't create recv_buffers entries for unknown channels  ([#654](https://github.com/paritytech/litep2p/pull/654))
+- webrtc: report outbound open failures in `on_channel_opened`  ([#653](https://github.com/paritytech/litep2p/pull/653))
+- webrtc: always drive substream teardown (backpressure + drop leaks)  ([#652](https://github.com/paritytech/litep2p/pull/652))
+- webrtc: drop non-STUN/DTLS datagrams at ingress and str0m bump  ([#646](https://github.com/paritytech/litep2p/pull/646))
+
+## [0.15.0] - 2026-08-17
+
+This release focuses on WebRTC. It is the first release with official WebRTC support. Expect things to break and get fixed in subsequent point releases.
+
+This release is also semver breaking on the error API. `Error::CannotReadSystemDnsConfig` now carries an opaque `DnsInitError` instead of a `hickory-resolver` error type, and the new `Error::DnsResolverInit` variant reports resolver construction failures. `Error` is now `#[non_exhaustive]`, so external `match` expressions over it require a wildcard arm. Together these changes keep `hickory-resolver` out of the public API, making future resolver bumps semver compatible.
+
+### Added
+
+- webrtc: support wildcard listen addresses  ([#640](https://github.com/paritytech/litep2p/pull/640))
+- bitswap: enable Keccak and BLAKE2b hashers for CIDs  ([#641](https://github.com/paritytech/litep2p/pull/641))
+
+### Changed
+
+- deps: bump `hickory-resolver` and `str0m`  ([#642](https://github.com/paritytech/litep2p/pull/642))
+- deps: bump `str0m` to 0.22  ([#639](https://github.com/paritytech/litep2p/pull/639))
+- webrtc: use a shared 16 KiB buffer for the `WebRtcTransport` stream ([#623](https://github.com/paritytech/litep2p/pull/623))
+
+### Fixed
+
+- dns: stop leaking hickory error types in litep2p's public API  ([#643](https://github.com/paritytech/litep2p/pull/643))
+- webrtc: enforce strict client network identity verification  ([#637](https://github.com/paritytech/litep2p/pull/637))
+- webrtc: fix input backpressure  ([#626](https://github.com/paritytech/litep2p/pull/626))
+- webrtc: properly handle `str0m::Event::Closed`  ([#627](https://github.com/paritytech/litep2p/pull/627))
+
+## [0.14.3] - 2026-06-22
+
+This patch release is dedicated entirely to strengthening the WebRTC transport layer, specifically focusing on connection resilience and build stability.
+
+### Fixed
+
+- fix(webrtc): decode errors during opening phase are not recoverable  ([#622](https://github.com/paritytech/litep2p/pull/622))
+- fix(webrtc): build vendored OpenSSL for str0m  ([#620](https://github.com/paritytech/litep2p/pull/620))
+- fix(webrtc): time out inbound and outbound opening data channels  ([#617](https://github.com/paritytech/litep2p/pull/617))
+
+## [0.14.2] - 2026-06-12
+
+This release hardens the Bitswap and WebRTC protocols against silent failure modes that could leave connections or pending work stuck without ever being reported to higher-level protocols.
+
+Bitswap now handles `SubstreamOpenFailure`, `DialFailure`, and `ConnectionClosed` events, bringing it in line with the other protocols. Previously, a failed outbound substream would leave responses stacking onto a dead queue, causing the peer to silently stop being served until the local node was restarted.
+
+WebRTC replaces several `unwrap`/`expect` calls in the connection event loop with proper error propagation, and now reports substream open failures to upper layers when the RTC association is no longer healthy, preventing protocols from hanging on a substream that will never open.
+
+### Fixed
+
+- bitswap: Handle substream open and connection failures to avoid stuck pending responses ([#618](https://github.com/paritytech/litep2p/pull/618))
+- webrtc: Avoid panics and properly close opening substreams ([#616](https://github.com/paritytech/litep2p/pull/616))
+
+## [0.14.1] - 2026-06-10
+
+This release focuses on advancing the WebRTC transport layer toward production readiness, along with stability patches and CI improvements.
+
+WebRTC has received substantial upgrades, including multiple listening addresses, backpressure handling, a spec-compliant multistream-select implementation, and critical bug fixes. While the implementation is still considered experimental, it is significantly closer to being production-ready.
+
+Additionally, this release mitigates overflow issues for long-running mDNS nodes and introduces QUIC support for DNS dialing.
+
+### Added
+
+- feat(webrtc): update how webrtc certificate is handled  ([#610](https://github.com/paritytech/litep2p/pull/610))
+- feat(webrtc): introduce `WebRtcListener` to support multiple listen addresses  ([#579](https://github.com/paritytech/litep2p/pull/579))
+- feat(webrtc): producer backpressure  ([#575](https://github.com/paritytech/litep2p/pull/575))
+- feat(webrtc): multistream-select protocol implementation  ([#573](https://github.com/paritytech/litep2p/pull/573))
+- Add automated publishing to crates.io  ([#599](https://github.com/paritytech/litep2p/pull/599))
+- support for dialing DNS addresses with QUIC  ([#542](https://github.com/paritytech/litep2p/pull/542))
+
+### Changed
+
+- refactor(webrtc): update str0m dep  ([#569](https://github.com/paritytech/litep2p/pull/569))
+- Replace unwrap/expect with proper error propagation  ([#535](https://github.com/paritytech/litep2p/pull/535))
+- webrtc: Decode webrtc message from multiple SCTP messages  ([#594](https://github.com/paritytech/litep2p/pull/594))
+
+### Fixed
+
+- fix(webrtx): ICE issue + substream shutdown procedure  ([#586](https://github.com/paritytech/litep2p/pull/586))
+- fix(webrtc): use `Protocol::WebRTCDirect` after Multiaddr version bump  ([#578](https://github.com/paritytech/litep2p/pull/578))
+- webrtc: Fix memory leak by detecting closed connections  ([#608](https://github.com/paritytech/litep2p/pull/608))
+- mdns: Avoid overflows on long running nodes  ([#585](https://github.com/paritytech/litep2p/pull/585))
+
 ## [0.14.0] - 2026-05-11
 
 This release updates several core dependencies, aligns clippy rules with the latest Rust version, and enhances observability for notification protocols.

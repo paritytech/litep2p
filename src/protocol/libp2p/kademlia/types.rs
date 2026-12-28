@@ -26,18 +26,15 @@
 
 use crate::{
     protocol::libp2p::kademlia::schema,
-    transport::manager::address::{AddressRecord, AddressStore},
+    transport::manager::address::{is_global_multiaddr, AddressRecord, AddressStore},
     PeerId,
 };
 
 use multiaddr::Multiaddr;
 
-#[allow(deprecated)]
-// TODO: remove `#[allow(deprecated)] once sha2-0.11 is released.
-//       See https://github.com/paritytech/litep2p/issues/449.
-use sha2::digest::generic_array::GenericArray;
+use sha2::digest::array::Array;
 
-use sha2::{digest::generic_array::typenum::U32, Digest, Sha256};
+use sha2::{digest::typenum::U32, Digest, Sha256};
 use uint::*;
 
 use std::{
@@ -46,7 +43,14 @@ use std::{
 };
 
 /// Maximum number of addresses to store for a peer.
-const MAX_ADDRESSES: usize = 32;
+pub(super) const MAX_ADDRESSES: usize = 32;
+
+/// Maximum total size of the addresses returned for a peer.
+///
+/// Remote peers choose these addresses, so the bound keeps one peer from filling a response.
+/// 96 bytes is the encoded size of `/dns/<48-char host>/tcp/<port>/wss/p2p/<Ed25519 peer ID>`
+/// (50 + 3 + 2 + 41 bytes). 20 peers with [`MAX_ADDRESSES`] such addresses fit a 70 KiB message.
+const MAX_ADDRESSES_SIZE: usize = MAX_ADDRESSES * 96;
 
 construct_uint! {
     /// 256-bit unsigned integer.
@@ -153,10 +157,7 @@ impl<T: Clone> Hash for Key<T> {
 
 /// The raw bytes of a key in the DHT keyspace.
 #[derive(PartialEq, Eq, Clone, Debug)]
-#[allow(deprecated)]
-// TODO: remove `#[allow(deprecated)] once sha2-0.11 is released.
-//       See https://github.com/paritytech/litep2p/issues/449.
-pub struct KeyBytes(GenericArray<u8, U32>);
+pub struct KeyBytes(Array<u8, U32>);
 
 impl KeyBytes {
     /// Creates a new key in the DHT keyspace by running the given
@@ -169,9 +170,6 @@ impl KeyBytes {
     }
 
     /// Computes the distance of the keys according to the XOR metric.
-    #[allow(deprecated)]
-    // TODO: remove `#[allow(deprecated)] once sha2-0.11 is released.
-    //       See https://github.com/paritytech/litep2p/issues/449.
     pub fn distance<U>(&self, other: &U) -> Distance
     where
         U: AsRef<KeyBytes>,
@@ -187,12 +185,9 @@ impl KeyBytes {
     ///
     /// `self xor other = distance <==> other = self xor distance`
     #[cfg(test)]
-    #[allow(deprecated)]
-    // TODO: remove `#[allow(deprecated)] once sha2-0.11 is released.
-    //       See https://github.com/paritytech/litep2p/issues/449.
     pub fn for_distance(&self, d: Distance) -> KeyBytes {
         let key_int = U256::from_big_endian(self.0.as_slice()) ^ d.0;
-        KeyBytes(GenericArray::from(key_int.to_big_endian()))
+        KeyBytes(Array::from(key_int.to_big_endian()))
     }
 }
 
@@ -296,9 +291,25 @@ impl KademliaPeer {
         }
     }
 
-    /// Returns the addresses of the peer.
+    /// Returns the best addresses of the peer, bounded in number and in total size.
     pub fn addresses(&self) -> Vec<Multiaddr> {
-        self.address_store.addresses(MAX_ADDRESSES)
+        let mut addresses = self.address_store.addresses(MAX_ADDRESSES);
+        let mut size: usize = addresses.iter().map(Multiaddr::len).sum();
+
+        // Drop the longest first, so oversized addresses can't crowd out the others.
+        while size > MAX_ADDRESSES_SIZE {
+            let longest = (0..addresses.len())
+                .max_by_key(|&index| addresses[index].len())
+                .expect("size is non-zero; qed");
+            size -= addresses.remove(longest).len();
+        }
+
+        addresses
+    }
+
+    /// Remove non-global addresses of the peer.
+    pub(super) fn retain_global_addresses(&mut self) {
+        self.address_store.retain(is_global_multiaddr);
     }
 }
 
@@ -329,13 +340,51 @@ impl From<&KademliaPeer> for schema::kademlia::Peer {
     fn from(peer: &KademliaPeer) -> Self {
         schema::kademlia::Peer {
             id: peer.peer.to_bytes(),
-            addrs: peer
-                .address_store
-                .addresses(MAX_ADDRESSES)
-                .iter()
-                .map(|address| address.to_vec())
-                .collect(),
+            addrs: peer.addresses().iter().map(|address| address.to_vec()).collect(),
             connection: peer.connection.into(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use multiaddr::Protocol;
+
+    fn dns_address(len: usize) -> Multiaddr {
+        Multiaddr::empty().with(Protocol::Dns("a".repeat(len).into()))
+    }
+
+    #[test]
+    fn addresses_bounded_in_size() {
+        let small = "/ip4/1.1.1.1/tcp/30333".parse::<Multiaddr>().unwrap();
+        let medium = dns_address(MAX_ADDRESSES_SIZE / 2);
+        let peer = KademliaPeer::new(
+            PeerId::random(),
+            vec![
+                dns_address(MAX_ADDRESSES_SIZE - 16),
+                medium.clone(),
+                small.clone(),
+            ],
+            ConnectionType::NotConnected,
+        );
+
+        let mut addresses = peer.addresses();
+        addresses.sort_by_key(Multiaddr::len);
+        assert_eq!(addresses, vec![small, medium]);
+        assert_eq!(schema::kademlia::Peer::from(&peer).addrs.len(), 2);
+    }
+
+    #[test]
+    fn addresses_bounded_in_number() {
+        let peer = KademliaPeer::new(
+            PeerId::random(),
+            (0..2 * MAX_ADDRESSES)
+                .map(|port| format!("/ip4/1.1.1.1/tcp/{port}").parse().unwrap())
+                .collect(),
+            ConnectionType::NotConnected,
+        );
+
+        assert_eq!(peer.addresses().len(), MAX_ADDRESSES);
     }
 }

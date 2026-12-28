@@ -24,7 +24,7 @@ use crate::{
         ed25519::Keypair,
         noise::{self, NoiseSocket},
     },
-    error::{Error, NegotiationError, SubstreamError},
+    error::{NegotiationError, SubstreamError},
     multistream_select::{dialer_select_proto, listener_select_proto, Negotiated, Version},
     protocol::{Direction, Permit, ProtocolCommand, ProtocolSet, SubstreamKeepAlive},
     substream,
@@ -43,7 +43,7 @@ use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 use tokio_util::compat::FuturesAsyncReadCompatExt;
 use url::Url;
 
-use std::{collections::HashMap, time::Duration};
+use std::{collections::HashMap, sync::Arc, time::Duration};
 
 mod schema {
     pub(super) mod noise {
@@ -70,9 +70,6 @@ pub struct NegotiatedSubstream {
 
     /// Permit.
     permit: Permit,
-
-    /// Whether this substream keeps connection alive while it exists.
-    keep_alive: SubstreamKeepAlive,
 }
 
 /// WebSocket connection error.
@@ -378,7 +375,7 @@ impl WebSocketConnection {
         stream: crate::yamux::Stream,
         permit: Permit,
         substream_id: SubstreamId,
-        protocols: HashMap<ProtocolName, SubstreamKeepAlive>,
+        protocols: Arc<HashMap<ProtocolName, SubstreamKeepAlive>>,
         substream_open_timeout: Duration,
     ) -> Result<NegotiatedSubstream, NegotiationError> {
         tracing::trace!(
@@ -395,7 +392,6 @@ impl WebSocketConnection {
             substream_open_timeout,
         )
         .await?;
-        let keep_alive = *protocols.get(&protocol).expect("protocol to be one of the keys");
 
         tracing::trace!(
             target: LOG_TARGET,
@@ -409,7 +405,6 @@ impl WebSocketConnection {
             substream_id,
             protocol,
             permit,
-            keep_alive,
         })
     }
 
@@ -421,7 +416,6 @@ impl WebSocketConnection {
         protocol: ProtocolName,
         fallback_names: Vec<ProtocolName>,
         substream_open_timeout: Duration,
-        keep_alive: SubstreamKeepAlive,
     ) -> Result<NegotiatedSubstream, SubstreamError> {
         tracing::debug!(target: LOG_TARGET, ?protocol, ?substream_id, "open substream");
 
@@ -460,20 +454,28 @@ impl WebSocketConnection {
             direction: Direction::Outbound(substream_id),
             protocol,
             permit,
-            keep_alive,
         })
     }
 
     /// Start the connection event loop without notifying protocols.
     /// This is used when protocols have already been notified during accept().
-    pub(crate) async fn start(mut self) -> crate::Result<()> {
+    ///
+    /// Runs until the connection is closed.
+    pub(crate) async fn start(mut self) {
         loop {
             tokio::select! {
                 substream = self.connection.next() => match substream {
                     Some(Ok(stream)) => {
                         let substream = self.protocol_set.next_substream_id();
                         let protocols = self.protocol_set.protocols_with_keep_alives();
-                        let permit = self.protocol_set.try_get_permit().ok_or(Error::ConnectionClosed)?;
+                        let Some(permit) = self.protocol_set.try_get_permit() else {
+                            tracing::debug!(
+                                target: LOG_TARGET,
+                                peer = ?self.peer,
+                                "protocols have disconnected, closing connection",
+                            );
+                            break;
+                        };
                         let substream_open_timeout = self.substream_open_timeout;
 
                         self.pending_substreams.push(Box::pin(async move {
@@ -503,15 +505,11 @@ impl WebSocketConnection {
                             ?error,
                             "connection closed with error"
                         );
-                        self.protocol_set.report_connection_closed(self.peer, self.connection_id).await?;
-
-                        return Ok(())
+                        break;
                     }
                     None => {
                         tracing::debug!(target: LOG_TARGET, peer = ?self.peer, "connection closed");
-                        self.protocol_set.report_connection_closed(self.peer, self.connection_id).await?;
-
-                        return Ok(())
+                        break;
                     }
                 },
                 substream = self.pending_substreams.select_next_some(), if !self.pending_substreams.is_empty() => {
@@ -533,9 +531,19 @@ impl WebSocketConnection {
                             };
 
                             if let (Some(protocol), Some(substream_id)) = (protocol, substream_id) {
-                                self.protocol_set
-                                    .report_substream_open_failure(protocol, substream_id, error)
-                                    .await?;
+                                if let Err(error) = self.protocol_set
+                                    .report_substream_open_failure(protocol.clone(), substream_id, error)
+                                    .await
+                                {
+                                    tracing::error!(
+                                        target: LOG_TARGET,
+                                        ?protocol,
+                                        peer = ?self.peer,
+                                        ?error,
+                                        "failed to register substream open failure to protocol",
+                                    );
+                                    break;
+                                }
                             }
                         }
                         Ok(substream) => {
@@ -545,23 +553,32 @@ impl WebSocketConnection {
                             let socket = FuturesAsyncReadCompatExt::compat(substream.io);
                             let bandwidth_sink = self.bandwidth_sink.clone();
                             let opening_permit = substream.permit;
-                            let lifetime_permit =
-                                substream.keep_alive.then(|| opening_permit.clone());
 
-                            let substream = substream::Substream::new_websocket(
-                                self.peer,
-                                substream_id,
-                                Substream::new(socket, bandwidth_sink, lifetime_permit),
-                                self.protocol_set.protocol_codec(&protocol)
-                            );
+                            let substream = |codec, lifetime_permit| {
+                                substream::Substream::new_websocket(
+                                    self.peer,
+                                    substream_id,
+                                    Substream::new(socket, bandwidth_sink, lifetime_permit),
+                                    codec,
+                                )
+                            };
 
-                            self.protocol_set.report_substream_open(
+                            if let Err(error) = self.protocol_set.report_substream_open(
                                 self.peer,
-                                protocol,
+                                protocol.clone(),
                                 direction,
                                 substream,
                                 opening_permit,
-                            ).await?;
+                            ).await {
+                                tracing::error!(
+                                    target: LOG_TARGET,
+                                    ?protocol,
+                                    peer = ?self.peer,
+                                    ?error,
+                                    "failed to register opened substream to protocol",
+                                );
+                                break;
+                            }
                         }
                     }
                 }
@@ -571,7 +588,7 @@ impl WebSocketConnection {
                         fallback_names,
                         substream_id,
                         permit,
-                        keep_alive,
+                        keep_alive: _,
                         connection_id: _,
                     }) => {
                         let control = self.control.clone();
@@ -594,7 +611,6 @@ impl WebSocketConnection {
                                     protocol.clone(),
                                     fallback_names,
                                     substream_open_timeout,
-                                    keep_alive,
                                 ),
                             )
                             .await
@@ -619,15 +635,26 @@ impl WebSocketConnection {
                             connection_id = ?self.connection_id,
                             "force closing connection",
                         );
-
-                        return self.protocol_set.report_connection_closed(self.peer, self.connection_id).await
+                        break;
                     }
                     None => {
                         tracing::debug!(target: LOG_TARGET, "protocols have exited, shutting down connection");
-                        return self.protocol_set.report_connection_closed(self.peer, self.connection_id).await
+                        break;
                     }
                 }
             }
+        }
+
+        if let Err(error) =
+            self.protocol_set.report_connection_closed(self.peer, self.connection_id).await
+        {
+            tracing::debug!(
+                target: LOG_TARGET,
+                peer = ?self.peer,
+                connection_id = ?self.connection_id,
+                ?error,
+                "failed to report connection closed",
+            );
         }
     }
 }
@@ -673,7 +700,7 @@ mod tests {
             Default::default(),
             Duration::from_secs(10),
             false,
-            Arc::new(TokioResolver::builder_tokio().unwrap().build()),
+            Arc::new(TokioResolver::builder_tokio().unwrap().build().unwrap()),
         )
         .await
         .unwrap();
@@ -789,7 +816,7 @@ mod tests {
             Default::default(),
             Duration::from_secs(10),
             false,
-            Arc::new(TokioResolver::builder_tokio().unwrap().build()),
+            Arc::new(TokioResolver::builder_tokio().unwrap().build().unwrap()),
         )
         .await
         .unwrap();
@@ -1061,7 +1088,7 @@ mod tests {
             Default::default(),
             Duration::from_secs(10),
             false,
-            Arc::new(TokioResolver::builder_tokio().unwrap().build()),
+            Arc::new(TokioResolver::builder_tokio().unwrap().build().unwrap()),
         )
         .await
         .unwrap();
@@ -1229,7 +1256,7 @@ mod tests {
             Default::default(),
             Duration::from_secs(10),
             false,
-            Arc::new(TokioResolver::builder_tokio().unwrap().build()),
+            Arc::new(TokioResolver::builder_tokio().unwrap().build().unwrap()),
         )
         .await
         .unwrap();
@@ -1383,7 +1410,7 @@ mod tests {
             Default::default(),
             Duration::from_secs(10),
             false,
-            Arc::new(TokioResolver::builder_tokio().unwrap().build()),
+            Arc::new(TokioResolver::builder_tokio().unwrap().build().unwrap()),
         )
         .await
         .unwrap();

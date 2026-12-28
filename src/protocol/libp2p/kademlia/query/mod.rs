@@ -35,7 +35,7 @@ use crate::{
 
 use bytes::Bytes;
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use self::{find_many_nodes::FindManyNodesContext, target_peers::PutToTargetPeersContext};
 
@@ -352,9 +352,12 @@ impl QueryEngine {
         &mut self,
         query_id: QueryId,
         record: Record,
-        peers_to_report: Vec<KademliaPeer>,
+        mut peers_to_report: Vec<KademliaPeer>,
         quorum: Quorum,
     ) -> QueryId {
+        let mut seen = HashSet::new();
+        peers_to_report.retain(|peer| seen.insert(peer.peer));
+
         tracing::debug!(
             target: LOG_TARGET,
             ?query_id,
@@ -470,6 +473,7 @@ impl QueryEngine {
         let target = Key::new(key);
         let config = GetProvidersConfig {
             local_peer_id: self.local_peer_id,
+            replication_factor: self.replication_factor,
             parallelism_factor: self.parallelism_factor,
             query: query_id,
             target,
@@ -491,7 +495,7 @@ impl QueryEngine {
         &mut self,
         query_id: QueryId,
         key: RecordKey,
-        peers: Vec<PeerId>,
+        peers: Vec<KademliaPeer>,
         quorum: Quorum,
     ) {
         tracing::debug!(
@@ -514,7 +518,7 @@ impl QueryEngine {
         &mut self,
         query_id: QueryId,
         provided_key: RecordKey,
-        peers: Vec<PeerId>,
+        peers: Vec<KademliaPeer>,
         quorum: Quorum,
     ) {
         tracing::debug!(
@@ -568,17 +572,23 @@ impl QueryEngine {
     }
 
     /// Register that `response` received from `peer`.
-    pub fn register_response(&mut self, query: QueryId, peer: PeerId, message: KademliaMessage) {
+    ///
+    /// Returns the peer that provided the response, if the peer operates in server mode.
+    pub fn register_response(
+        &mut self,
+        query: QueryId,
+        peer: PeerId,
+        message: KademliaMessage,
+    ) -> Option<KademliaPeer> {
         tracing::trace!(target: LOG_TARGET, ?query, ?peer, "register response");
 
         match self.queries.get_mut(&query) {
             None => {
                 tracing::trace!(target: LOG_TARGET, ?query, ?peer, "response for a stale query");
+                None
             }
             Some(QueryType::FindNode { context }) => match message {
-                KademliaMessage::FindNode { peers, .. } => {
-                    context.register_response(peer, peers);
-                }
+                KademliaMessage::FindNode { peers, .. } => context.register_response(peer, peers),
                 message => {
                     tracing::debug!(
                         target: LOG_TARGET,
@@ -587,12 +597,11 @@ impl QueryEngine {
                         "unexpected response to `FIND_NODE`: {message}",
                     );
                     context.register_response_failure(peer);
+                    None
                 }
             },
             Some(QueryType::PutRecord { context, .. }) => match message {
-                KademliaMessage::FindNode { peers, .. } => {
-                    context.register_response(peer, peers);
-                }
+                KademliaMessage::FindNode { peers, .. } => context.register_response(peer, peers),
                 message => {
                     tracing::debug!(
                         target: LOG_TARGET,
@@ -601,11 +610,13 @@ impl QueryEngine {
                         "unexpected response to `FIND_NODE` during `PUT_VALUE` query: {message}",
                     );
                     context.register_response_failure(peer);
+                    None
                 }
             },
             Some(QueryType::PutRecordToPeers { context, .. }) => match message {
                 KademliaMessage::FindNode { peers, .. } => {
                     context.register_response(peer, peers);
+                    None
                 }
                 message => {
                     tracing::debug!(
@@ -615,12 +626,11 @@ impl QueryEngine {
                         "unexpected response to `FIND_NODE` during `PUT_VALUE` (to peers): {message}",
                     );
                     context.register_response_failure(peer);
+                    None
                 }
             },
             Some(QueryType::PutRecordToFoundNodes { context }) => match message {
-                KademliaMessage::PutValue { .. } => {
-                    context.register_response(peer);
-                }
+                KademliaMessage::PutValue { .. } => context.register_response(peer),
                 message => {
                     tracing::debug!(
                         target: LOG_TARGET,
@@ -629,6 +639,7 @@ impl QueryEngine {
                         "unexpected response to `PUT_VALUE`: {message}",
                     );
                     context.register_response_failure(peer);
+                    None
                 }
             },
             Some(QueryType::GetRecord { context }) => match message {
@@ -642,12 +653,11 @@ impl QueryEngine {
                         "unexpected response to `GET_VALUE`: {message}",
                     );
                     context.register_response_failure(peer);
+                    None
                 }
             },
             Some(QueryType::AddProvider { context, .. }) => match message {
-                KademliaMessage::FindNode { peers, .. } => {
-                    context.register_response(peer, peers);
-                }
+                KademliaMessage::FindNode { peers, .. } => context.register_response(peer, peers),
                 message => {
                     tracing::debug!(
                         target: LOG_TARGET,
@@ -656,11 +666,16 @@ impl QueryEngine {
                         "unexpected response to `FIND_NODE` during `ADD_PROVIDER` query: {message}",
                     );
                     context.register_response_failure(peer);
+                    None
                 }
             },
             Some(QueryType::AddProviderToFoundNodes { context, .. }) => match message {
+                // TODO: the spec defines no response to `ADD_PROVIDER`, so to learn that the peer
+                // operates in server mode we should track the substream opening & message sending
+                // success instead.
                 KademliaMessage::AddProvider { .. } => {
                     context.register_response(peer);
+                    None
                 }
                 message => {
                     tracing::debug!(
@@ -670,6 +685,7 @@ impl QueryEngine {
                         "unexpected response to `ADD_PROVIDER`: {message}",
                     );
                     context.register_response_failure(peer);
+                    None
                 }
             },
             Some(QueryType::GetProviders { context }) => match message {
@@ -677,9 +693,7 @@ impl QueryEngine {
                     key: _,
                     providers,
                     peers,
-                } => {
-                    context.register_response(peer, providers, peers);
-                }
+                } => context.register_response(peer, providers, peers),
                 message => {
                     tracing::debug!(
                         target: LOG_TARGET,
@@ -688,6 +702,7 @@ impl QueryEngine {
                         "unexpected response to `GET_PROVIDERS`: {message}",
                     );
                     context.register_response_failure(peer);
+                    None
                 }
             },
         }
@@ -871,7 +886,7 @@ impl QueryEngine {
 
     /// Get next action from the [`QueryEngine`].
     pub fn next_action(&mut self) -> Option<QueryAction> {
-        for (_, state) in self.queries.iter_mut() {
+        for state in self.queries.values_mut() {
             let action = match state {
                 QueryType::FindNode { context } => context.next_action(),
                 QueryType::PutRecord { context, .. } => context.next_action(),
@@ -1191,7 +1206,7 @@ mod tests {
         engine.start_put_record_to_found_nodes_requests_tracking(
             original_query_id,
             record_key.clone(),
-            peers.iter().map(|p| p.peer).collect(),
+            peers.clone(),
             Quorum::All,
         );
 
@@ -1324,7 +1339,7 @@ mod tests {
         engine.start_put_record_to_found_nodes_requests_tracking(
             original_query_id,
             record_key.clone(),
-            peers.iter().map(|p| p.peer).collect(),
+            peers.clone(),
             Quorum::All,
         );
 
@@ -1523,7 +1538,7 @@ mod tests {
         engine.start_put_record_to_found_nodes_requests_tracking(
             original_query_id,
             record_key.clone(),
-            peers.iter().map(|p| p.peer).collect(),
+            peers.clone(),
             Quorum::One,
         );
 
@@ -1609,6 +1624,41 @@ mod tests {
                 assert_eq!(record.value, original_record.value);
             }
             event => panic!("invalid event received {:?}", event),
+        }
+    }
+
+    #[test]
+    fn put_record_to_duplicate_peers_succeeds() {
+        let mut engine = QueryEngine::new(PeerId::random(), 20usize, 3usize);
+        let record_key = RecordKey::new(&vec![1, 2, 3, 4]);
+        let record = Record::new(record_key.clone(), vec![1, 3, 3, 7]);
+        let peer = KademliaPeer::new(PeerId::random(), vec![], ConnectionType::NotConnected);
+        let query_id = QueryId(1341);
+
+        engine.start_put_record_to_peers(
+            query_id,
+            record,
+            vec![peer.clone(), peer.clone()],
+            Quorum::All,
+        );
+
+        let peers = match engine.next_action() {
+            Some(QueryAction::PutRecordToFoundNodes { peers, .. }) => peers,
+            _ => panic!("invalid event received"),
+        };
+        assert_eq!(peers.len(), 1);
+
+        engine.start_put_record_to_found_nodes_requests_tracking(
+            query_id,
+            record_key,
+            peers,
+            Quorum::All,
+        );
+        engine.register_send_success(query_id, peer.peer);
+
+        match engine.next_action() {
+            Some(QueryAction::PutRecordQuerySucceeded { query, .. }) => assert_eq!(query, query_id),
+            _ => panic!("invalid event received"),
         }
     }
 
@@ -1730,7 +1780,7 @@ mod tests {
         engine.start_add_provider_to_found_nodes_requests_tracking(
             original_query_id,
             original_provided_key.clone(),
-            peers.iter().map(|p| p.peer).collect(),
+            peers.clone(),
             Quorum::All,
         );
 
@@ -1869,7 +1919,7 @@ mod tests {
         engine.start_add_provider_to_found_nodes_requests_tracking(
             add_query_id,
             original_provided_key.clone(),
-            peers.iter().map(|p| p.peer).collect(),
+            peers.clone(),
             Quorum::All,
         );
 
@@ -2056,7 +2106,7 @@ mod tests {
         engine.start_add_provider_to_found_nodes_requests_tracking(
             add_query_id,
             original_provided_key.clone(),
-            peers.iter().map(|p| p.peer).collect(),
+            peers.clone(),
             Quorum::One,
         );
 

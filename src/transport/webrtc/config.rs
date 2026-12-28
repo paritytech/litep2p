@@ -22,16 +22,44 @@
 
 use multiaddr::Multiaddr;
 
+use crate::transport::{webrtc::certificate::DtlsCertificate, CONNECTION_OPEN_TIMEOUT};
+
 /// WebRTC transport configuration.
+///
+/// To be valid, the configuration must contain at least one listen address,
+/// otherwise, the WebRTC transport is not initialized.
 #[derive(Debug)]
 pub struct Config {
-    /// WebRTC listening address.
+    /// WebRTC listen addresses.
+    ///
+    /// Wildcard addresses are expanded to specific interface addresses when advertised.
     pub listen_addresses: Vec<Multiaddr>,
 
     /// Connection datagram buffer size.
     ///
     /// How many datagrams can the buffer between `WebRtcTransport` and a connection handler hold.
     pub datagram_buffer_size: usize,
+
+    /// Optional pre-generated DTLS certificate.
+    ///
+    /// If `None`, a fresh certificate is generated on every start.
+    pub certificate: Option<DtlsCertificate>,
+
+    /// Connection open timeout.
+    ///
+    /// How long an inbound connection may take from the first STUN message
+    /// until it is accepted by litep2p.
+    pub connection_open_timeout: std::time::Duration,
+}
+
+impl Config {
+    /// Returns `true` if the WebRTC configuration is usable.
+    ///
+    /// A configuration is valid only when it specifies at least one listen
+    /// address.
+    pub fn is_valid(&self) -> bool {
+        !self.listen_addresses.is_empty()
+    }
 }
 
 impl Default for Config {
@@ -41,6 +69,8 @@ impl Default for Config {
                 .parse()
                 .expect("valid multiaddress")],
             datagram_buffer_size: 2048,
+            certificate: None,
+            connection_open_timeout: CONNECTION_OPEN_TIMEOUT,
         }
     }
 }

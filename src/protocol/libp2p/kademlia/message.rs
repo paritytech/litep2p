@@ -136,7 +136,11 @@ impl KademliaMessage {
     }
 
     /// Create `FIND_NODE` response.
-    pub fn find_node_response<K: AsRef<[u8]>>(key: K, peers: Vec<KademliaPeer>) -> Vec<u8> {
+    pub fn find_node_response<K: AsRef<[u8]>>(
+        key: K,
+        peers: Vec<KademliaPeer>,
+        max_size: usize,
+    ) -> Option<Vec<u8>> {
         let message = schema::kademlia::Message {
             key: key.as_ref().to_vec(),
             cluster_level_raw: 10,
@@ -145,10 +149,7 @@ impl KademliaMessage {
             ..Default::default()
         };
 
-        let mut buf = Vec::with_capacity(message.encoded_len());
-        message.encode(&mut buf).expect("Vec<u8> to provide needed capacity");
-
-        buf
+        encode_response(message, max_size)
     }
 
     /// Create `PUT_VALUE` response.
@@ -176,7 +177,8 @@ impl KademliaMessage {
         key: RecordKey,
         peers: Vec<KademliaPeer>,
         record: Option<Record>,
-    ) -> Vec<u8> {
+        max_size: usize,
+    ) -> Option<Vec<u8>> {
         let message = schema::kademlia::Message {
             key: key.to_vec(),
             cluster_level_raw: 10,
@@ -186,10 +188,7 @@ impl KademliaMessage {
             ..Default::default()
         };
 
-        let mut buf = Vec::with_capacity(message.encoded_len());
-        message.encode(&mut buf).expect("Vec<u8> to provide needed capacity");
-
-        buf
+        encode_response(message, max_size)
     }
 
     /// Create `ADD_PROVIDER` message with `provider`.
@@ -232,7 +231,8 @@ impl KademliaMessage {
     pub fn get_providers_response(
         providers: Vec<ContentProvider>,
         closer_peers: &[KademliaPeer],
-    ) -> Vec<u8> {
+        max_size: usize,
+    ) -> Option<Vec<u8>> {
         let provider_peers = providers
             .into_iter()
             .map(|p| {
@@ -254,10 +254,7 @@ impl KademliaMessage {
             ..Default::default()
         };
 
-        let mut buf = Vec::with_capacity(message.encoded_len());
-        message.encode(&mut buf).expect("Vec<u8> to provide needed capacity");
-
-        buf
+        encode_response(message, max_size)
     }
 
     /// Get [`KademliaMessage`] from bytes.
@@ -357,6 +354,45 @@ impl KademliaMessage {
             }
         }
     }
+
+    /// Remove non-global addresses of the peers carried in the message.
+    ///
+    /// Closer peers left without addresses are dropped, as they are unreachable. Providers are
+    /// kept: the provider identity is the payload and can be resolved with `FIND_NODE`.
+    pub fn retain_global_addresses(&mut self) {
+        fn retain_closer_peers(peers: &mut Vec<KademliaPeer>) {
+            peers.retain_mut(|peer| {
+                peer.retain_global_addresses();
+                !peer.address_store.is_empty()
+            });
+        }
+
+        match self {
+            Self::FindNode { peers, .. } | Self::GetRecord { peers, .. } =>
+                retain_closer_peers(peers),
+            Self::GetProviders {
+                peers, providers, ..
+            } => {
+                retain_closer_peers(peers);
+                providers.iter_mut().for_each(KademliaPeer::retain_global_addresses);
+            }
+            Self::AddProvider { providers, .. } =>
+                providers.iter_mut().for_each(KademliaPeer::retain_global_addresses),
+            Self::PutValue { .. } => {}
+        }
+    }
+}
+
+/// Encode `message`, dropping the farthest closer peers and then providers until it fits into
+/// `max_size`. Returns `None` if it doesn't fit even without them.
+fn encode_response(mut message: schema::kademlia::Message, max_size: usize) -> Option<Vec<u8>> {
+    while message.encoded_len() > max_size {
+        if message.closer_peers.pop().is_none() {
+            message.provider_peers.pop()?;
+        }
+    }
+
+    Some(message.encode_to_vec())
 }
 
 fn record_to_schema(record: Record) -> schema::kademlia::Record {
@@ -399,6 +435,7 @@ fn record_from_schema(record: schema::kademlia::Record) -> Option<Record> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use multiaddr::Multiaddr;
 
     #[test]
     fn non_empty_publisher_and_ttl_are_preserved() {
@@ -435,5 +472,108 @@ mod tests {
         let got_record = record_from_schema(record_to_schema(record.clone())).unwrap();
 
         assert_eq!(got_record, record);
+    }
+
+    fn peer() -> KademliaPeer {
+        KademliaPeer::new(
+            PeerId::random(),
+            vec!["/ip4/1.1.1.1/tcp/30333".parse().unwrap()],
+            ConnectionType::NotConnected,
+        )
+    }
+
+    #[test]
+    fn response_drops_farthest_closer_peers_to_fit() {
+        let peers = vec![peer(), peer(), peer()];
+        let full = KademliaMessage::find_node_response(b"key", peers.clone(), usize::MAX).unwrap();
+        let trimmed =
+            KademliaMessage::find_node_response(b"key", peers.clone(), full.len() - 1).unwrap();
+
+        match KademliaMessage::from_bytes(BytesMut::from(&trimmed[..]), 20) {
+            Some(KademliaMessage::FindNode { peers: kept, .. }) => assert_eq!(
+                kept.iter().map(|peer| peer.peer).collect::<Vec<_>>(),
+                vec![peers[0].peer, peers[1].peer],
+            ),
+            message => panic!("unexpected message: {message:?}"),
+        }
+    }
+
+    #[test]
+    fn response_drops_closer_peers_before_providers() {
+        let provider = peer();
+        let providers = || {
+            vec![ContentProvider {
+                peer: provider.peer,
+                addresses: provider.addresses(),
+            }]
+        };
+        let closer = [peer()];
+        let full =
+            KademliaMessage::get_providers_response(providers(), &closer, usize::MAX).unwrap();
+        let trimmed =
+            KademliaMessage::get_providers_response(providers(), &closer, full.len() - 1).unwrap();
+
+        match KademliaMessage::from_bytes(BytesMut::from(&trimmed[..]), 20) {
+            Some(KademliaMessage::GetProviders {
+                peers, providers, ..
+            }) => {
+                assert!(peers.is_empty());
+                assert_eq!(providers.len(), 1);
+                assert_eq!(providers[0].peer, provider.peer);
+            }
+            message => panic!("unexpected message: {message:?}"),
+        }
+
+        assert!(KademliaMessage::get_providers_response(providers(), &closer, 0).is_none());
+    }
+
+    #[test]
+    fn retain_global_addresses() {
+        let peer = |addresses: &[&str]| {
+            KademliaPeer::new(
+                PeerId::random(),
+                addresses.iter().map(|address| address.parse().unwrap()).collect(),
+                ConnectionType::NotConnected,
+            )
+        };
+        let private_only = peer(&["/ip4/10.0.0.1/tcp/30333", "/ip6/fd00::1/tcp/30333"]);
+        let mixed = peer(&["/ip4/192.168.1.1/tcp/30333", "/ip4/8.8.8.8/tcp/30333"]);
+        let dns = peer(&["/dns/example.com/tcp/30333"]);
+        let no_addresses = peer(&[]);
+
+        let mut message = KademliaMessage::GetProviders {
+            key: None,
+            peers: vec![
+                private_only.clone(),
+                mixed.clone(),
+                dns.clone(),
+                no_addresses.clone(),
+            ],
+            providers: vec![private_only.clone(), mixed.clone()],
+        };
+        message.retain_global_addresses();
+
+        let KademliaMessage::GetProviders {
+            peers, providers, ..
+        } = message
+        else {
+            panic!("message type changed");
+        };
+
+        // Closer peers left without addresses are dropped.
+        assert_eq!(
+            peers.iter().map(|peer| peer.peer).collect::<Vec<_>>(),
+            vec![mixed.peer, dns.peer],
+        );
+        assert_eq!(
+            peers[0].addresses(),
+            vec!["/ip4/8.8.8.8/tcp/30333".parse::<Multiaddr>().unwrap()],
+        );
+        assert_eq!(peers[1].addresses(), dns.addresses());
+
+        // Providers are kept even if left without addresses.
+        assert_eq!(providers[0].peer, private_only.peer);
+        assert!(providers[0].addresses().is_empty());
+        assert_eq!(providers[1].addresses(), peers[0].addresses());
     }
 }

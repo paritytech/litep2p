@@ -23,21 +23,31 @@
 use crate::{
     config::Role,
     crypto::{ed25519::Keypair, noise::NoiseContext},
-    transport::{webrtc::util::WebRtcMessage, Endpoint},
+    transport::{
+        common::InboundOpening,
+        webrtc::{
+            rtc::Rtc,
+            socket::WebRtcSocket,
+            util::{extract_framed_message, WebRtcMessage},
+            AddressPair,
+        },
+        Endpoint,
+    },
     types::ConnectionId,
     Error, PeerId,
 };
 
+use bytes::BytesMut;
 use multiaddr::{Multiaddr, Protocol};
 use multihash_codetable::Code;
 use str0m::{
     channel::ChannelId,
     config::Fingerprint,
     net::{DatagramRecv, DatagramSend, Protocol as Str0mProtocol, Receive},
-    Event, IceConnectionState, Input, Output, Rtc,
+    Event, IceConnectionState, Input, Output,
 };
 
-use std::{net::SocketAddr, time::Instant};
+use std::{net::SocketAddr, sync::Arc, time::Instant};
 
 /// Logging target for the file.
 const LOG_TARGET: &str = "litep2p::webrtc::connection";
@@ -91,6 +101,9 @@ pub enum WebRtcEvent {
 /// After the handshake is done, this object is destroyed and a new WebRTC connection object
 /// is created which implements a normal connection event loop dealing with substreams.
 pub struct OpeningWebRtcConnection {
+    /// Inbound opening capacity and absolute deadline.
+    opening: InboundOpening<Instant>,
+
     /// WebRTC object
     rtc: Rtc,
 
@@ -106,11 +119,23 @@ pub struct OpeningWebRtcConnection {
     /// Local keypair.
     id_keypair: Keypair,
 
-    /// Peer address
-    peer_address: SocketAddr,
+    /// Addresses of the session.
+    addrs: AddressPair,
 
-    /// Local address.
-    local_address: SocketAddr,
+    /// Socket the session's datagrams are received on and sent from.
+    socket: Arc<WebRtcSocket>,
+
+    /// Inbound noise-channel byte buffer for reassembling protobuf frames.
+    ///
+    /// The libp2p-go msgio implementation issues two separate `Write` calls:
+    ///  - variant length
+    ///  - protobuf body
+    ///
+    /// These will become two distinct SCTP messages on the data channel.
+    ///
+    /// Accumulate raw bytes here and only attempt protobuf decode once a
+    /// full `varint length ++ body` frame is available.
+    noise_recv_buffer: BytesMut,
 }
 
 /// Connection state.
@@ -150,48 +175,82 @@ impl OpeningWebRtcConnection {
         connection_id: ConnectionId,
         noise_channel_id: ChannelId,
         id_keypair: Keypair,
-        peer_address: SocketAddr,
-        local_address: SocketAddr,
+        addrs: AddressPair,
+        socket: Arc<WebRtcSocket>,
+        opening: InboundOpening<Instant>,
     ) -> OpeningWebRtcConnection {
         tracing::trace!(
             target: LOG_TARGET,
             ?connection_id,
-            ?peer_address,
+            ?addrs,
             "new connection opened",
         );
 
         Self {
+            opening,
             rtc,
             state: State::Closed,
             connection_id,
             noise_channel_id,
             id_keypair,
-            peer_address,
-            local_address,
+            addrs,
+            socket,
+            noise_recv_buffer: BytesMut::new(),
         }
     }
 
+    /// Returns the [`ConnectionId`] assigned to this opening connection.
+    pub fn connection_id(&self) -> &ConnectionId {
+        &self.connection_id
+    }
+
+    /// Absolute opening deadline.
+    #[cfg(test)]
+    pub fn deadline(&self) -> Instant {
+        self.opening.deadline
+    }
+
+    /// Access the `Rtc` object.
+    #[cfg(test)]
+    pub fn rtc_mut(&mut self) -> &mut Rtc {
+        &mut self.rtc
+    }
+
+    /// Whether the opening deadline has elapsed.
+    pub fn is_expired(&self) -> bool {
+        Instant::now() >= self.opening.deadline
+    }
+
+    /// Socket the session's datagrams are received on and sent from.
+    pub fn socket(&self) -> &Arc<WebRtcSocket> {
+        &self.socket
+    }
+
     /// Get remote fingerprint to bytes.
-    fn remote_fingerprint(&mut self) -> Vec<u8> {
+    fn remote_fingerprint(&mut self) -> crate::Result<Vec<u8>> {
         let fingerprint = self
             .rtc
             .direct_api()
             .remote_dtls_fingerprint()
-            .expect("fingerprint to exist")
-            .clone();
+            .ok_or(Error::Other("fingerprint expected to exist".to_string()))?;
         Self::fingerprint_to_bytes(&fingerprint)
     }
 
     /// Get local fingerprint as bytes.
-    fn local_fingerprint(&mut self) -> Vec<u8> {
-        Self::fingerprint_to_bytes(self.rtc.direct_api().local_dtls_fingerprint())
+    fn local_fingerprint(&mut self) -> crate::Result<Vec<u8>> {
+        let fingerprint = self
+            .rtc
+            .direct_api()
+            .local_dtls_fingerprint()
+            .ok_or(Error::Other("fingerprint expected to exist".to_string()))?;
+        Self::fingerprint_to_bytes(&fingerprint)
     }
 
     /// Convert `Fingerprint` to bytes.
-    fn fingerprint_to_bytes(fingerprint: &Fingerprint) -> Vec<u8> {
+    fn fingerprint_to_bytes(fingerprint: &Fingerprint) -> crate::Result<Vec<u8>> {
         multihash::Multihash::<64>::wrap(Code::Sha2_256.into(), &fingerprint.bytes)
-            .expect("fingerprint's len to be 32 bytes")
-            .to_bytes()
+            .map_err(|_| Error::Other("fingerprint's len expected to be 32 bytes".to_string()))
+            .map(|fingerprint| fingerprint.to_bytes())
     }
 
     /// Once a Noise data channel has been opened, even though the light client was the dialer,
@@ -199,7 +258,12 @@ impl OpeningWebRtcConnection {
     ///
     /// Create the first Noise handshake message and send it to remote peer.
     fn on_noise_channel_open(&mut self) -> crate::Result<()> {
-        tracing::trace!(target: LOG_TARGET, "send initial noise handshake");
+        tracing::trace!(
+            target: LOG_TARGET,
+            connection_id = ?self.connection_id,
+            peer = ?self.addrs.remote,
+            "send initial noise handshake",
+        );
 
         let State::Opened { mut context } = std::mem::replace(&mut self.state, State::Poisoned)
         else {
@@ -209,11 +273,21 @@ impl OpeningWebRtcConnection {
         // create first noise handshake and send it to remote peer
         let payload = WebRtcMessage::encode(context.first_message(Role::Dialer)?, None);
 
-        self.rtc
+        let succeeded = self
+            .rtc
             .channel(self.noise_channel_id)
             .ok_or(Error::ChannelDoesntExist)?
             .write(true, payload.as_slice())
             .map_err(Error::WebRtc)?;
+
+        if !succeeded {
+            tracing::error!(
+                target: LOG_TARGET,
+                connection_id = ?self.connection_id,
+                "sending first noise handshake message failed: channel full"
+            );
+            return Err(Error::ChannelClogged);
+        }
 
         self.state = State::HandshakeSent { context };
         Ok(())
@@ -221,9 +295,15 @@ impl OpeningWebRtcConnection {
 
     /// Handle timeout.
     pub fn on_timeout(&mut self) -> crate::Result<()> {
+        if self.is_expired() {
+            return Err(Error::Timeout);
+        }
+
         if let Err(error) = self.rtc.handle_input(Input::Timeout(Instant::now())) {
             tracing::error!(
                 target: LOG_TARGET,
+                connection_id = ?self.connection_id,
+                peer = ?self.addrs.remote,
                 ?error,
                 "failed to handle timeout for `Rtc`"
             );
@@ -244,8 +324,38 @@ impl OpeningWebRtcConnection {
     ///
     /// If the peer is accepted, [`OpeningWebRtcConnection::on_accept()`] is called which creates
     /// the final Noise message and sends it to the remote peer, concluding the handshake.
-    fn on_noise_channel_data(&mut self, data: Vec<u8>) -> crate::Result<WebRtcEvent> {
-        tracing::trace!(target: LOG_TARGET, "handle noise handshake reply");
+    fn on_noise_channel_data(&mut self, data: Vec<u8>) -> crate::Result<Option<WebRtcEvent>> {
+        tracing::trace!(
+            target: LOG_TARGET,
+            connection_id = ?self.connection_id,
+            peer = ?self.addrs.remote,
+            len = data.len(),
+            buffered = self.noise_recv_buffer.len(),
+            "noise channel data received",
+        );
+
+        self.noise_recv_buffer.extend_from_slice(&data);
+
+        let body = match extract_framed_message(&mut self.noise_recv_buffer)? {
+            Some(body) => body,
+            None => {
+                tracing::trace!(
+                    target: LOG_TARGET,
+                    connection_id = ?self.connection_id,
+                    peer = ?self.addrs.remote,
+                    buffered = self.noise_recv_buffer.len(),
+                    "incomplete noise frame, waiting for more bytes",
+                );
+                return Ok(None);
+            }
+        };
+
+        tracing::trace!(
+            target: LOG_TARGET,
+            connection_id = ?self.connection_id,
+            peer = ?self.addrs.remote,
+            "handle noise handshake reply",
+        );
 
         let State::HandshakeSent { mut context } =
             std::mem::replace(&mut self.state, State::Poisoned)
@@ -253,11 +363,26 @@ impl OpeningWebRtcConnection {
             return Err(Error::InvalidState);
         };
 
-        let message = WebRtcMessage::decode(&data)?.payload.ok_or(Error::InvalidData)?;
+        // Decode errors are not recoverable.
+        let WebRtcMessage {
+            payload: Some(message),
+            flag: None,
+        } = WebRtcMessage::decode(&body)?
+        else {
+            tracing::debug!(
+                target: LOG_TARGET,
+                connection_id = ?self.connection_id,
+                peer = ?self.addrs.remote,
+                "non-payload frame during noise handshake, closing channel"
+            );
+            return Err(Error::ConnectionClosed);
+        };
         let remote_peer_id = context.get_remote_peer_id(&message)?;
 
         tracing::trace!(
             target: LOG_TARGET,
+            connection_id = ?self.connection_id,
+            peer = ?self.addrs.remote,
             ?remote_peer_id,
             "remote reply parsed successfully",
         );
@@ -268,31 +393,39 @@ impl OpeningWebRtcConnection {
             .rtc
             .direct_api()
             .remote_dtls_fingerprint()
-            .expect("fingerprint to exist")
-            .clone()
+            .ok_or(Error::InvalidState)?
             .bytes;
 
         let certificate =
             multihash::Multihash::<64>::wrap(Code::Sha2_256.into(), &remote_fingerprint)
-                .expect("fingerprint's len to be 32 bytes");
+                .map_err(|_| Error::InvalidCertificate)?;
 
         let address = Multiaddr::empty()
-            .with(Protocol::from(self.peer_address.ip()))
-            .with(Protocol::Udp(self.peer_address.port()))
-            .with(Protocol::WebRTC)
+            .with(Protocol::from(self.addrs.remote.ip()))
+            .with(Protocol::Udp(self.addrs.remote.port()))
+            .with(Protocol::WebRTCDirect)
             .with(Protocol::Certhash(certificate))
             .with(Protocol::P2p(remote_peer_id.into()));
 
-        Ok(WebRtcEvent::ConnectionOpened {
+        Ok(Some(WebRtcEvent::ConnectionOpened {
             peer: remote_peer_id,
             endpoint: Endpoint::listener(address, self.connection_id),
-        })
+        }))
     }
 
     /// Accept connection by sending the final Noise handshake message
     /// and return the `Rtc` object for further use.
     pub fn on_accept(mut self) -> crate::Result<Rtc> {
-        tracing::trace!(target: LOG_TARGET, "accept webrtc connection");
+        if self.is_expired() {
+            return Err(Error::Timeout);
+        }
+
+        tracing::trace!(
+            target: LOG_TARGET,
+            connection_id = ?self.connection_id,
+            peer = ?self.addrs.remote,
+            "accept webrtc connection",
+        );
 
         let State::Validating { mut context } = std::mem::replace(&mut self.state, State::Poisoned)
         else {
@@ -305,44 +438,60 @@ impl OpeningWebRtcConnection {
         let mut channel =
             self.rtc.channel(self.noise_channel_id).ok_or(Error::ChannelDoesntExist)?;
 
-        channel.write(true, payload.as_slice()).map_err(Error::WebRtc)?;
+        let succeeded = channel.write(true, payload.as_slice()).map_err(Error::WebRtc)?;
+
+        if !succeeded {
+            tracing::error!(
+                target: LOG_TARGET,
+                connection_id = ?self.connection_id,
+                "sending second noise handshake message failed: channel full"
+            );
+            return Err(Error::ChannelClogged);
+        }
+
         self.rtc.direct_api().close_data_channel(self.noise_channel_id);
+
+        // Closing the channel may have discarded the `Rtc`.
+        if !self.rtc.is_alive() {
+            return Err(Error::Disconnected);
+        }
 
         Ok(self.rtc)
     }
 
     /// Handle input from peer.
     pub fn on_input(&mut self, buffer: DatagramRecv) -> crate::Result<()> {
+        if self.is_expired() {
+            return Err(Error::Timeout);
+        }
+
         tracing::trace!(
             target: LOG_TARGET,
-            peer = ?self.peer_address,
+            peer = ?self.addrs.remote,
             "handle input from peer",
         );
 
         let message = Input::Receive(
             Instant::now(),
             Receive {
-                source: self.peer_address,
+                source: self.addrs.remote,
                 proto: Str0mProtocol::Udp,
-                destination: self.local_address,
+                destination: self.addrs.local,
                 contents: buffer,
             },
         );
 
-        match self.rtc.accepts(&message) {
-            true => self.rtc.handle_input(message).map_err(|error| {
-                tracing::debug!(target: LOG_TARGET, source = ?self.peer_address, ?error, "failed to handle data");
-                Error::InputRejected
-            }),
-            false => {
-                tracing::warn!(
-                    target: LOG_TARGET,
-                    peer = ?self.peer_address,
-                    "input rejected",
-                );
-                Err(Error::InputRejected)
-            }
-        }
+        // Let str0m handle input validation internally, similar to how the initial STUN packet is
+        // handled
+        self.rtc.handle_input(message).map_err(|error| {
+            tracing::debug!(
+                target: LOG_TARGET,
+                source = ?self.addrs.remote,
+                ?error,
+                "failed to handle data"
+            );
+            Error::InputRejected
+        })
     }
 
     /// Progress the state of [`OpeningWebRtcConnection`].
@@ -350,6 +499,8 @@ impl OpeningWebRtcConnection {
         if !self.rtc.is_alive() {
             tracing::debug!(
                 target: LOG_TARGET,
+                connection_id = ?self.connection_id,
+                peer = ?self.addrs.remote,
                 "`Rtc` is not alive, closing `WebRtcConnection`"
             );
 
@@ -357,12 +508,17 @@ impl OpeningWebRtcConnection {
         }
 
         loop {
+            if self.is_expired() {
+                return WebRtcEvent::ConnectionClosed;
+            }
+
             let output = match self.rtc.poll_output() {
                 Ok(output) => output,
                 Err(error) => {
                     tracing::debug!(
                         target: LOG_TARGET,
                         connection_id = ?self.connection_id,
+                        peer = ?self.addrs.remote,
                         ?error,
                         "`WebRtcConnection::poll_process()` failed",
                     );
@@ -375,6 +531,8 @@ impl OpeningWebRtcConnection {
                 Output::Transmit(transmit) => {
                     tracing::trace!(
                         target: LOG_TARGET,
+                        connection_id = ?self.connection_id,
+                        peer = ?self.addrs.remote,
                         "transmit data",
                     );
 
@@ -383,17 +541,27 @@ impl OpeningWebRtcConnection {
                         datagram: transmit.contents,
                     };
                 }
-                Output::Timeout(timeout) => return WebRtcEvent::Timeout { timeout },
+                Output::Timeout(timeout) => {
+                    return WebRtcEvent::Timeout {
+                        timeout: timeout.min(self.opening.deadline),
+                    };
+                }
                 Output::Event(e) => match e {
                     Event::IceConnectionStateChange(v) =>
                         if v == IceConnectionState::Disconnected {
-                            tracing::trace!(target: LOG_TARGET, "ice connection closed");
+                            tracing::trace!(
+                                target: LOG_TARGET,
+                                connection_id = ?self.connection_id,
+                                peer = ?self.addrs.remote,
+                                "ice connection closed",
+                            );
                             return WebRtcEvent::ConnectionClosed;
                         },
                     Event::ChannelOpen(channel_id, name) => {
                         tracing::trace!(
                             target: LOG_TARGET,
                             connection_id = ?self.connection_id,
+                            peer = ?self.addrs.remote,
                             ?channel_id,
                             ?name,
                             "channel opened",
@@ -403,9 +571,19 @@ impl OpeningWebRtcConnection {
                             tracing::warn!(
                                 target: LOG_TARGET,
                                 connection_id = ?self.connection_id,
+                                peer = ?self.addrs.remote,
                                 ?channel_id,
                                 "ignoring opened channel",
                             );
+                            // Do not silently ignore channels opened during the noise handshake.
+                            // Close them instead.
+                            //
+                            // As stated in the spec under the Connection-Security section:
+                            // Implementations MAY open streams before completion of the Noise
+                            // handshake. Applications MUST take special
+                            // care what application data they send,
+                            // since at this point the peer is not yet authenticated.
+                            self.rtc.direct_api().close_data_channel(channel_id);
                             continue;
                         }
 
@@ -413,6 +591,7 @@ impl OpeningWebRtcConnection {
                             tracing::debug!(
                                 target: LOG_TARGET,
                                 connection_id = ?self.connection_id,
+                                peer = ?self.addrs.remote,
                                 ?error,
                                 "noise channel open failed",
                             );
@@ -422,6 +601,8 @@ impl OpeningWebRtcConnection {
                     Event::ChannelData(data) => {
                         tracing::trace!(
                             target: LOG_TARGET,
+                            connection_id = ?self.connection_id,
+                            peer = ?self.addrs.remote,
                             "data received over channel",
                         );
 
@@ -430,17 +611,20 @@ impl OpeningWebRtcConnection {
                                 target: LOG_TARGET,
                                 channel_id = ?data.id,
                                 connection_id = ?self.connection_id,
+                                peer = ?self.addrs.remote,
                                 "ignoring data from channel",
                             );
                             continue;
                         }
 
                         match self.on_noise_channel_data(data.data) {
-                            Ok(event) => return event,
+                            Ok(Some(event)) => return event,
+                            Ok(None) => continue,
                             Err(error) => {
                                 tracing::debug!(
                                     target: LOG_TARGET,
                                     connection_id = ?self.connection_id,
+                                    peer = ?self.addrs.remote,
                                     ?error,
                                     "noise channel data handling failed",
                                 );
@@ -449,12 +633,43 @@ impl OpeningWebRtcConnection {
                         }
                     }
                     Event::ChannelClose(channel_id) => {
-                        tracing::debug!(target: LOG_TARGET, ?channel_id, "channel closed");
+                        tracing::debug!(
+                            target: LOG_TARGET,
+                            connection_id = ?self.connection_id,
+                            peer = ?self.addrs.remote,
+                            ?channel_id,
+                            "channel closed",
+                        );
                     }
                     Event::Connected => match std::mem::replace(&mut self.state, State::Poisoned) {
                         State::Closed => {
-                            let remote_fingerprint = self.remote_fingerprint();
-                            let local_fingerprint = self.local_fingerprint();
+                            let remote_fingerprint = match self.remote_fingerprint() {
+                                Ok(fingerprint) => fingerprint,
+                                Err(err) => {
+                                    tracing::debug!(
+                                        target: LOG_TARGET,
+                                        connection_id = ?self.connection_id,
+                                        peer = ?self.addrs.remote,
+                                        ?err,
+                                        "Failed creating remote peer fingerprint"
+                                    );
+                                    return WebRtcEvent::ConnectionClosed;
+                                }
+                            };
+
+                            let local_fingerprint = match self.local_fingerprint() {
+                                Ok(fingerprint) => fingerprint,
+                                Err(err) => {
+                                    tracing::debug!(
+                                        target: LOG_TARGET,
+                                        connection_id = ?self.connection_id,
+                                        peer = ?self.addrs.remote,
+                                        ?err,
+                                        "Failed creating local peer fingerprint"
+                                    );
+                                    return WebRtcEvent::ConnectionClosed;
+                                }
+                            };
 
                             let context = match NoiseContext::with_prologue(
                                 &self.id_keypair,
@@ -464,7 +679,8 @@ impl OpeningWebRtcConnection {
                                 Err(err) => {
                                     tracing::error!(
                                         target: LOG_TARGET,
-                                        peer = ?self.peer_address,
+                                        connection_id = ?self.connection_id,
+                                        peer = ?self.addrs.remote,
                                         "NoiseContext failed with error {err}",
                                     );
 
@@ -474,7 +690,8 @@ impl OpeningWebRtcConnection {
 
                             tracing::debug!(
                                 target: LOG_TARGET,
-                                peer = ?self.peer_address,
+                                connection_id = ?self.connection_id,
+                                peer = ?self.addrs.remote,
                                 "connection opened",
                             );
 
@@ -483,7 +700,8 @@ impl OpeningWebRtcConnection {
                         state => {
                             tracing::debug!(
                                 target: LOG_TARGET,
-                                peer = ?self.peer_address,
+                                connection_id = ?self.connection_id,
+                                peer = ?self.addrs.remote,
                                 ?state,
                                 "invalid state for connection"
                             );

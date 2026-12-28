@@ -32,16 +32,22 @@
 use crate::{
     addresses::PublicAddresses,
     config::Litep2pConfig,
-    error::DialError,
+    error::{DialError, DnsInitError},
+    executor::Executor,
     protocol::{
-        libp2p::{bitswap::Bitswap, identify::Identify, kademlia::Kademlia, ping::Ping},
+        libp2p::{
+            bitswap::Bitswap,
+            identify::Identify,
+            kademlia::{self, Kademlia, KademliaMode},
+            ping::Ping,
+        },
         mdns::Mdns,
         notification::NotificationProtocol,
         request_response::RequestResponseProtocol,
         SubstreamKeepAlive,
     },
     transport::{
-        manager::{SupportedTransport, TransportManager, TransportManagerBuilder},
+        manager::{InboundProtocol, SupportedTransport, TransportManager, TransportManagerBuilder},
         tcp::TcpTransport,
         TransportBuilder, TransportEvent,
     },
@@ -54,7 +60,11 @@ use crate::transport::webrtc::WebRtcTransport;
 #[cfg(feature = "websocket")]
 use crate::transport::websocket::WebSocketTransport;
 
-use hickory_resolver::{name_server::TokioConnectionProvider, TokioResolver};
+use hickory_resolver::{
+    config::{LookupIpStrategy, ResolverConfig, ResolverOpts, GOOGLE},
+    net::runtime::TokioRuntimeProvider,
+    TokioResolver,
+};
 use multiaddr::{Multiaddr, Protocol};
 use transport::Endpoint;
 use types::ConnectionId;
@@ -62,7 +72,7 @@ use types::ConnectionId;
 pub use bandwidth::BandwidthSink;
 pub use error::Error;
 pub use peer_id::{ParseError, PeerId};
-use std::{collections::HashSet, sync::Arc};
+use std::{collections::HashSet, sync::Arc, time::Duration};
 pub use types::protocol::ProtocolName;
 
 pub(crate) mod peer_id;
@@ -80,7 +90,14 @@ pub mod types;
 pub mod yamux;
 
 mod bandwidth;
+
+// Exposed under `fuzz` so the harnesses can reach `webrtc_listener_negotiate` and
+// `WebRtcDialerState`, which parse protocol negotiation off the wire.
+#[cfg(not(feature = "fuzz"))]
 mod multistream_select;
+#[cfg(feature = "fuzz")]
+pub mod multistream_select;
+
 pub mod utils;
 
 #[cfg(test)]
@@ -149,6 +166,12 @@ pub struct Litep2p {
 
     /// Bandwidth sink.
     bandwidth_sink: BandwidthSink,
+
+    /// Executor of the protocols started after [`Litep2p::new`].
+    executor: Arc<dyn Executor>,
+
+    /// Keep-alive timeout of the protocols started after [`Litep2p::new`].
+    keep_alive_timeout: Duration,
 }
 
 impl Litep2p {
@@ -158,16 +181,22 @@ impl Litep2p {
         let bandwidth_sink = BandwidthSink::new();
         let mut listen_addresses = vec![];
 
-        let (resolver_config, resolver_opts) = if litep2p_config.use_system_dns_config {
+        let (resolver_config, mut resolver_opts) = if litep2p_config.use_system_dns_config {
             hickory_resolver::system_conf::read_system_conf()
-                .map_err(Error::CannotReadSystemDnsConfig)?
+                .map_err(|error| Error::CannotReadSystemDnsConfig(DnsInitError::new(error)))?
         } else {
-            (Default::default(), Default::default())
+            (
+                ResolverConfig::udp_and_tcp(&GOOGLE),
+                ResolverOpts::default(),
+            )
         };
+        resolver_opts.ip_strategy = LookupIpStrategy::Ipv4AndIpv6; // prefer A records
+
         let resolver = Arc::new(
-            TokioResolver::builder_with_config(resolver_config, TokioConnectionProvider::default())
+            TokioResolver::builder_with_config(resolver_config, TokioRuntimeProvider::default())
                 .with_options(resolver_opts)
-                .build(),
+                .build()
+                .map_err(|error| Error::DnsResolverInit(DnsInitError::new(error)))?,
         );
 
         let supported_transports = Self::supported_transports(&litep2p_config);
@@ -200,7 +229,8 @@ impl Litep2p {
                 config.codec,
                 litep2p_config.keep_alive_timeout,
                 SubstreamKeepAlive::Yes,
-            );
+                InboundProtocol::Accept,
+            )?;
             let executor = Arc::clone(&litep2p_config.executor);
             litep2p_config.executor.run(Box::pin(async move {
                 NotificationProtocol::new(service, config, executor).run().await
@@ -221,7 +251,8 @@ impl Litep2p {
                 config.codec,
                 litep2p_config.keep_alive_timeout,
                 SubstreamKeepAlive::Yes,
-            );
+                InboundProtocol::Accept,
+            )?;
             litep2p_config.executor.run(Box::pin(async move {
                 RequestResponseProtocol::new(service, config).run().await
             }));
@@ -232,15 +263,23 @@ impl Litep2p {
             tracing::debug!(target: LOG_TARGET, protocol = ?protocol_name, "enable user protocol");
 
             let service = transport_manager.register_protocol(
-                protocol_name,
+                protocol_name.clone(),
                 Vec::new(),
                 protocol.codec(),
                 litep2p_config.keep_alive_timeout,
                 // TODO: make configurable by user.
                 SubstreamKeepAlive::Yes,
-            );
+                InboundProtocol::Accept,
+            )?;
             litep2p_config.executor.run(Box::pin(async move {
-                let _ = protocol.run(service).await;
+                if let Err(error) = protocol.run(service).await {
+                    tracing::error!(
+                        target: LOG_TARGET,
+                        protocol = %protocol_name,
+                        ?error,
+                        "user protocol exited with an error",
+                    );
+                }
             }));
         }
 
@@ -258,7 +297,8 @@ impl Litep2p {
                 ping_config.codec,
                 litep2p_config.keep_alive_timeout,
                 SubstreamKeepAlive::No,
-            );
+                InboundProtocol::Accept,
+            )?;
             litep2p_config.executor.run(Box::pin(async move {
                 Ping::new(service, ping_config).run().await
             }));
@@ -266,26 +306,12 @@ impl Litep2p {
 
         // start kademlia protocol event loops
         for kademlia_config in litep2p_config.kademlia.into_iter() {
-            tracing::debug!(
-                target: LOG_TARGET,
-                protocol_names = ?kademlia_config.protocol_names,
-                "enable ipfs kademlia protocol",
-            );
-
-            let main_protocol =
-                kademlia_config.protocol_names.first().expect("protocol name to exist");
-            let fallback_names = kademlia_config.protocol_names.iter().skip(1).cloned().collect();
-
-            let service = transport_manager.register_protocol(
-                main_protocol.clone(),
-                fallback_names,
-                kademlia_config.codec,
+            Self::start_kademlia(
+                &mut transport_manager,
+                &litep2p_config.executor,
                 litep2p_config.keep_alive_timeout,
-                SubstreamKeepAlive::Yes,
-            );
-            litep2p_config.executor.run(Box::pin(async move {
-                let _ = Kademlia::new(service, kademlia_config).run().await;
-            }));
+                kademlia_config,
+            )?;
         }
 
         // start identify protocol event loop if enabled
@@ -304,7 +330,8 @@ impl Litep2p {
                     identify_config.codec,
                     litep2p_config.keep_alive_timeout,
                     SubstreamKeepAlive::No,
-                );
+                    InboundProtocol::Accept,
+                )?;
                 identify_config.public = Some(litep2p_config.keypair.public().into());
 
                 Some((service, identify_config))
@@ -325,7 +352,8 @@ impl Litep2p {
                 bitswap_config.codec,
                 litep2p_config.keep_alive_timeout,
                 SubstreamKeepAlive::Yes,
-            );
+                InboundProtocol::Accept,
+            )?;
             litep2p_config.executor.run(Box::pin(async move {
                 Bitswap::new(service, bitswap_config).run().await
             }));
@@ -361,19 +389,27 @@ impl Litep2p {
             transport_manager.register_transport(SupportedTransport::Quic, Box::new(transport));
         }
 
-        // enable webrtc transport if the config exists
+        // Enable webrtc transport if the config exists and is valid.
+        // A config without any listen address is skipped gracefully instead of
+        // failing startup.
         #[cfg(feature = "webrtc")]
         if let Some(config) = litep2p_config.webrtc.take() {
-            let handle = transport_manager.transport_handle(Arc::clone(&litep2p_config.executor));
-            let (transport, transport_listen_addresses) =
-                <WebRtcTransport as TransportBuilder>::new(handle, config, resolver.clone())?;
+            if !config.is_valid() {
+                tracing::warn!(target: LOG_TARGET, "Invalid WebRtc Config, no listen address specified");
+            } else {
+                let handle =
+                    transport_manager.transport_handle(Arc::clone(&litep2p_config.executor));
+                let (transport, transport_listen_addresses) =
+                    <WebRtcTransport as TransportBuilder>::new(handle, config, resolver.clone())?;
 
-            for address in transport_listen_addresses {
-                transport_manager.register_listen_address(address.clone());
-                listen_addresses.push(address.with(Protocol::P2p(local_peer_id.into())));
+                for address in transport_listen_addresses {
+                    transport_manager.register_listen_address(address.clone());
+                    listen_addresses.push(address.with(Protocol::P2p(local_peer_id.into())));
+                }
+
+                transport_manager
+                    .register_transport(SupportedTransport::WebRtc, Box::new(transport));
             }
-
-            transport_manager.register_transport(SupportedTransport::WebRtc, Box::new(transport));
         }
 
         // enable websocket transport if the config exists
@@ -402,9 +438,8 @@ impl Litep2p {
             }));
         }
 
-        // if identify was enabled, give it the enabled protocols and listen addresses and start it
-        if let Some((service, mut identify_config)) = identify_info.take() {
-            identify_config.protocols = transport_manager.protocols().cloned().collect();
+        // if identify was enabled, start it
+        if let Some((service, identify_config)) = identify_info.take() {
             let identify = Identify::new(service, identify_config);
 
             litep2p_config.executor.run(Box::pin(async move {
@@ -429,7 +464,70 @@ impl Litep2p {
             bandwidth_sink,
             listen_addresses,
             transport_manager,
+            executor: litep2p_config.executor,
+            keep_alive_timeout: litep2p_config.keep_alive_timeout,
         })
+    }
+
+    /// Register a Kademlia instance and start its event loop.
+    fn start_kademlia(
+        transport_manager: &mut TransportManager,
+        executor: &Arc<dyn Executor>,
+        keep_alive_timeout: Duration,
+        kademlia_config: kademlia::Config,
+    ) -> crate::Result<()> {
+        tracing::debug!(
+            target: LOG_TARGET,
+            protocol_names = ?kademlia_config.protocol_names,
+            mode = ?kademlia_config.mode,
+            "enable ipfs kademlia protocol",
+        );
+
+        let main_protocol = kademlia_config
+            .protocol_names
+            .first()
+            .expect("main protocol name is always pushed first; qed");
+        let fallback_names = kademlia_config.protocol_names.iter().skip(1).cloned().collect();
+
+        // client-mode instances don't answer inbound requests, so their protocol names are
+        // neither advertised nor negotiated on substreams opened by remote peers
+        let inbound = match kademlia_config.mode {
+            KademliaMode::Client => InboundProtocol::Deny,
+            KademliaMode::Server => InboundProtocol::Accept,
+        };
+
+        let service = transport_manager.register_protocol(
+            main_protocol.clone(),
+            fallback_names,
+            kademlia_config.codec,
+            keep_alive_timeout,
+            SubstreamKeepAlive::Yes,
+            inbound,
+        )?;
+        executor.run(Box::pin(async move {
+            let _ = Kademlia::new(service, kademlia_config).run().await;
+        }));
+        Ok(())
+    }
+
+    /// Add a Kademlia instance to the running node.
+    ///
+    /// The instance uses the connections that are already established.
+    ///
+    /// Dropping the [`kademlia::KademliaHandle`] stops the instance, which then unregisters its
+    /// protocol names. [`kademlia::KademliaHandle::shutdown`] resolves once they can be
+    /// registered again.
+    ///
+    /// Fails with [`Error::ProtocolAlreadyExists`] if one of the instance's protocol names is
+    /// already in use.
+    pub fn register_kademlia(&mut self, kademlia_config: kademlia::Config) -> crate::Result<()> {
+        Self::start_kademlia(
+            &mut self.transport_manager,
+            &self.executor,
+            self.keep_alive_timeout,
+            kademlia_config,
+        )?;
+        Ok(())
     }
 
     /// Collect supported transports before initializing the transports themselves.

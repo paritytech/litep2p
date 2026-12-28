@@ -21,7 +21,7 @@
 //! [`/ipfs/bitswap/1.2.0`](https://github.com/ipfs/specs/blob/main/BITSWAP.md) implementation.
 
 use crate::{
-    error::{Error, ImmediateDialError},
+    error::{Error, ImmediateDialError, SubstreamError},
     protocol::{Direction, TransportEvent, TransportService},
     substream::Substream,
     types::{
@@ -144,6 +144,11 @@ pub(crate) struct Bitswap {
     /// Pending outbound actions.
     pending_outbound: HashMap<PeerId, Vec<SubstreamAction>>,
 
+    /// Outbound substream opens in flight, mapped back to their target peer so that
+    /// [`TransportEvent::SubstreamOpenFailure`] (which only carries a [`SubstreamId`])
+    /// can be associated with the queued actions in [`Self::pending_outbound`].
+    pending_substreams: HashMap<SubstreamId, PeerId>,
+
     /// Inbound substreams.
     inbound: StreamMap<PeerId, Substream>,
 
@@ -162,6 +167,7 @@ impl Bitswap {
             cmd_rx: config.cmd_rx,
             event_tx: config.event_tx,
             pending_outbound: HashMap::new(),
+            pending_substreams: HashMap::new(),
             inbound: StreamMap::new(),
             outbound: HashMap::new(),
             pending_dials: HashSet::new(),
@@ -223,54 +229,8 @@ impl Bitswap {
 
             // Process payload (blocks).
             for block in message.payload {
-                let Some(Prefix {
-                    version,
-                    codec,
-                    multihash_type,
-                    multihash_len: _,
-                }) = Prefix::from_bytes(&block.prefix)
-                else {
-                    tracing::trace!(target: LOG_TARGET, ?peer, "invalid CID prefix received");
-                    continue;
-                };
-
-                // Create multihash from the block data.
-                let Ok(code) = Code::try_from(multihash_type) else {
-                    tracing::trace!(
-                        target: LOG_TARGET,
-                        ?peer,
-                        multihash_type,
-                        "usupported multihash type",
-                    );
-                    continue;
-                };
-
-                let multihash = code.digest(&block.data);
-
-                // We need to convert multihash to version supported by `cid` crate.
-                let Ok(multihash) =
-                    cid::multihash::Multihash::wrap(multihash.code(), multihash.digest())
-                else {
-                    tracing::trace!(
-                        target: LOG_TARGET,
-                        ?peer,
-                        multihash_type,
-                        "multihash size > 64 unsupported",
-                    );
-                    continue;
-                };
-
-                match Cid::new(version, codec, multihash) {
-                    Ok(cid) => responses.push(ResponseType::Block {
-                        cid,
-                        block: block.data,
-                    }),
-                    Err(error) => tracing::trace!(
-                        target: LOG_TARGET,
-                        ?peer,
-                        ?error,
-                        "invalid CID received",
-                    ),
+                if let Some(response) = block_to_response(&peer, block) {
+                    responses.push(response);
                 }
             }
 
@@ -305,6 +265,8 @@ impl Bitswap {
         substream_id: SubstreamId,
         mut substream: Substream,
     ) {
+        self.pending_substreams.remove(&substream_id);
+
         let Some(actions) = self.pending_outbound.remove(&peer) else {
             tracing::warn!(target: LOG_TARGET, ?peer, ?substream_id, "pending outbound entry doesn't exist");
             return;
@@ -334,6 +296,58 @@ impl Bitswap {
         self.outbound.insert(peer, substream);
     }
 
+    /// Handle connection closed event.
+    ///
+    /// Drop all peer-scoped outbound state so the next request/response can open a fresh
+    /// substream instead of waiting behind state tied to a closed connection.
+    fn on_connection_closed(&mut self, peer: PeerId) {
+        if self.outbound.remove(&peer).is_some() {
+            tracing::debug!(target: LOG_TARGET, ?peer, "dropping outbound substream on connection close");
+        }
+        self.pending_outbound.remove(&peer);
+        self.pending_dials.remove(&peer);
+        self.pending_substreams.retain(|_, pending_peer| pending_peer != &peer);
+        self.inbound.remove(&peer);
+    }
+
+    /// Dial to remote peer failed.
+    fn on_dial_failure(&mut self, peer: PeerId) {
+        if !self.pending_dials.remove(&peer) {
+            return;
+        }
+        let dropped = self.pending_outbound.remove(&peer).map(|actions| actions.len()).unwrap_or(0);
+        tracing::debug!(
+            target: LOG_TARGET,
+            ?peer,
+            dropped_actions = dropped,
+            "dial failed, dropping queued bitswap actions",
+        );
+    }
+
+    /// Failed to open an outbound substream that we previously requested.
+    fn on_substream_open_failure(&mut self, substream_id: SubstreamId, error: SubstreamError) {
+        let Some(peer) = self.pending_substreams.remove(&substream_id) else {
+            tracing::debug!(
+                target: LOG_TARGET,
+                ?substream_id,
+                ?error,
+                "outbound substream open failed for unknown substream id",
+            );
+            return;
+        };
+
+        let dropped = self.pending_outbound.remove(&peer).map(|actions| actions.len()).unwrap_or(0);
+
+        tracing::debug!(
+            target: LOG_TARGET,
+            ?peer,
+            ?substream_id,
+            ?error,
+            dropped_actions = dropped,
+            "outbound substream open failed, dropping queued bitswap actions",
+        );
+    }
+
     /// Handle connection established event.
     fn on_connection_established(&mut self, peer: PeerId) {
         // If we have pending actions for this peer, open a substream.
@@ -344,16 +358,21 @@ impl Bitswap {
                 "open substream after connection established",
             );
 
-            if let Err(error) = self.service.open_substream(peer) {
-                tracing::debug!(
-                    target: LOG_TARGET,
-                    ?peer,
-                    ?error,
-                    "failed to open substream after connection established",
-                );
-                // Drop all pending actions; they are not going to be handled anyway, and we need
-                // the entry to be empty to properly open subsequent substreams.
-                self.pending_outbound.remove(&peer);
+            match self.service.open_substream(peer) {
+                Ok(substream_id) => {
+                    self.pending_substreams.insert(substream_id, peer);
+                }
+                Err(error) => {
+                    tracing::debug!(
+                        target: LOG_TARGET,
+                        ?peer,
+                        ?error,
+                        "failed to open substream after connection established",
+                    );
+                    // Drop all pending actions; they are not going to be handled anyway, and we
+                    // need the entry to be empty to properly open subsequent substreams.
+                    self.pending_outbound.remove(&peer);
+                }
             }
         }
     }
@@ -362,33 +381,48 @@ impl Bitswap {
     fn open_substream_or_dial(&mut self, peer: PeerId) {
         tracing::trace!(target: LOG_TARGET, ?peer, "open substream");
 
-        if let Err(error) = self.service.open_substream(peer) {
-            tracing::trace!(
-                target: LOG_TARGET,
-                ?peer,
-                ?error,
-                "failed to open substream, dialing peer",
-            );
+        match self.service.open_substream(peer) {
+            Ok(substream_id) => {
+                self.pending_substreams.insert(substream_id, peer);
+            }
+            Err(error) => {
+                tracing::trace!(
+                    target: LOG_TARGET,
+                    ?peer,
+                    ?error,
+                    "failed to open substream, dialing peer",
+                );
 
-            // Failed to open substream, try to dial the peer.
-            match self.service.dial(&peer) {
-                Ok(()) => {
-                    // Store the peer to open a substream once it is connected.
-                    self.pending_dials.insert(peer);
-                }
-                Err(ImmediateDialError::AlreadyConnected) => {
-                    // By the time we tried to dial peer, it got connected.
-                    if let Err(error) = self.service.open_substream(peer) {
-                        tracing::trace!(
-                            target: LOG_TARGET,
-                            ?peer,
-                            ?error,
-                            "failed to open substream for a second time",
-                        );
+                // Failed to open substream, try to dial the peer.
+                match self.service.dial(&peer) {
+                    Ok(()) => {
+                        // Store the peer to open a substream once it is connected.
+                        self.pending_dials.insert(peer);
                     }
-                }
-                Err(error) => {
-                    tracing::debug!(target: LOG_TARGET, ?peer, ?error, "failed to dial peer");
+                    Err(ImmediateDialError::AlreadyConnected) => {
+                        // By the time we tried to dial peer, it got connected.
+                        match self.service.open_substream(peer) {
+                            Ok(substream_id) => {
+                                self.pending_substreams.insert(substream_id, peer);
+                            }
+                            Err(error) => {
+                                tracing::trace!(
+                                    target: LOG_TARGET,
+                                    ?peer,
+                                    ?error,
+                                    "failed to open substream for a second time",
+                                );
+                                // No event will ever arrive for this attempt; drop the queued
+                                // actions so the next response triggers a fresh open.
+                                self.pending_outbound.remove(&peer);
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        tracing::debug!(target: LOG_TARGET, ?peer, ?error, "failed to dial peer");
+                        // Same rationale as above: no event will ever arrive.
+                        self.pending_outbound.remove(&peer);
+                    }
                 }
             }
         }
@@ -470,8 +504,16 @@ impl Bitswap {
                         Direction::Outbound(substream_id) =>
                             self.on_outbound_substream(peer, substream_id, substream).await,
                     },
+                    Some(TransportEvent::SubstreamOpenFailure { substream, error }) => {
+                        self.on_substream_open_failure(substream, error);
+                    }
+                    Some(TransportEvent::ConnectionClosed { peer }) => {
+                        self.on_connection_closed(peer);
+                    }
+                    Some(TransportEvent::DialFailure { peer, .. }) => {
+                        self.on_dial_failure(peer);
+                    }
                     None => return,
-                    event => tracing::trace!(target: LOG_TARGET, ?event, "unhandled event"),
                 },
                 command = self.cmd_rx.recv() => match command {
                     Some(BitswapCommand::SendRequest { peer, cids }) => {
@@ -505,6 +547,63 @@ impl Bitswap {
                     }
                 }
             }
+        }
+    }
+}
+
+/// Reconstruct an inbound block's [`Cid`] by re-hashing its payload with the multihash
+/// algorithm named in the block prefix, returning it as a [`ResponseType::Block`].
+///
+/// Returns `None` (silently dropping the block) when the prefix is malformed or names a
+/// multihash this build cannot compute. The set of computable hashers is governed by the
+/// `multihash-codetable` features in `Cargo.toml`: a served block whose hasher is not
+/// compiled in cannot be verified here and is discarded with no response to the requester,
+/// so that feature set must cover every hash the peers we talk to may use.
+fn block_to_response(peer: &PeerId, block: schema::bitswap::Block) -> Option<ResponseType> {
+    let Some(Prefix {
+        version,
+        codec,
+        multihash_type,
+        multihash_len: _,
+    }) = Prefix::from_bytes(&block.prefix)
+    else {
+        tracing::trace!(target: LOG_TARGET, ?peer, "invalid CID prefix received");
+        return None;
+    };
+
+    // Create multihash from the block data.
+    let Ok(code) = Code::try_from(multihash_type) else {
+        tracing::trace!(
+            target: LOG_TARGET,
+            ?peer,
+            multihash_type,
+            "unsupported multihash type",
+        );
+        return None;
+    };
+
+    let multihash = code.digest(&block.data);
+
+    // We need to convert multihash to version supported by `cid` crate.
+    let Ok(multihash) = cid::multihash::Multihash::wrap(multihash.code(), multihash.digest())
+    else {
+        tracing::trace!(
+            target: LOG_TARGET,
+            ?peer,
+            multihash_type,
+            "multihash size > 64 unsupported",
+        );
+        return None;
+    };
+
+    match Cid::new(version, codec, multihash) {
+        Ok(cid) => Some(ResponseType::Block {
+            cid,
+            block: block.data,
+        }),
+        Err(error) => {
+            tracing::trace!(target: LOG_TARGET, ?peer, ?error, "invalid CID received");
+            None
         }
     }
 }
@@ -698,7 +797,19 @@ fn extract_next_batch<'a>(
 mod tests {
     use cid::multihash::Multihash;
 
+    use crate::{
+        addresses::PublicAddresses,
+        protocol::{ProtocolName, SubstreamKeepAlive},
+        transport::{
+            manager::{handle::InnerTransportManagerCommand, TransportManagerHandle},
+            KEEP_ALIVE_TIMEOUT,
+        },
+    };
+
     use super::*;
+    use parking_lot::RwLock;
+    use std::sync::{atomic::AtomicUsize, Arc};
+    use tokio::sync::mpsc;
 
     fn cid(block: &[u8]) -> Cid {
         let codec = 0x55;
@@ -707,6 +818,168 @@ mod tests {
             Multihash::wrap(multihash.code(), multihash.digest()).expect("to be valid multihash");
 
         Cid::new_v1(codec, multihash)
+    }
+
+    fn bitswap() -> Bitswap {
+        let local_peer = PeerId::random();
+        let (cmd_tx, _cmd_rx) = mpsc::channel::<InnerTransportManagerCommand>(64);
+
+        let handle = TransportManagerHandle::new(
+            local_peer,
+            Arc::new(RwLock::new(HashMap::new())),
+            cmd_tx,
+            HashSet::new(),
+            Default::default(),
+            PublicAddresses::new(local_peer),
+            Default::default(),
+        );
+
+        let (service, _) = TransportService::new(
+            local_peer,
+            ProtocolName::from(config::PROTOCOL_NAME),
+            Vec::new(),
+            Arc::new(AtomicUsize::new(0usize)),
+            handle,
+            KEEP_ALIVE_TIMEOUT,
+            SubstreamKeepAlive::No,
+        );
+        let (config, _) = Config::new();
+
+        Bitswap::new(service, config)
+    }
+
+    fn pending_action() -> SubstreamAction {
+        SubstreamAction::SendRequest(vec![(cid(b"test"), WantType::Have)])
+    }
+
+    /// Build the wire block a peer would send for `data` hashed with multihash `code`,
+    /// paired with the CID we expect [`block_to_response`] to reconstruct for it.
+    fn served_block(multihash_code: u64, data: &[u8]) -> (Cid, schema::bitswap::Block) {
+        let code = Code::try_from(multihash_code)
+            .expect("hasher must be compiled into multihash-codetable");
+        let digest = code.digest(data);
+        let multihash =
+            Multihash::wrap(digest.code(), digest.digest()).expect("to be valid multihash");
+        let expected = Cid::new_v1(0x55, multihash);
+        let prefix = Prefix {
+            version: expected.version(),
+            codec: expected.codec(),
+            multihash_type: multihash_code,
+            multihash_len: expected.hash().size(),
+        }
+        .to_bytes();
+
+        (
+            expected,
+            schema::bitswap::Block {
+                prefix,
+                data: data.to_vec(),
+            },
+        )
+    }
+
+    // Regression test for silently-dropped inbound blocks: the bulletin/Substrate Bitswap
+    // server advertises SHA2-256 (0x12), Keccak-256 (0x1b) and BLAKE2b-256 (0xb220), so the
+    // receive path must be able to reconstruct the CID for a block hashed with any of them.
+    // Previously `multihash-codetable` was built with only the `sha2` feature, so
+    // `Code::try_from` failed for the latter two and those blocks were dropped with no
+    // response, showing up at the requester as timeouts. Keep this in lockstep with the
+    // codetable feature set in `Cargo.toml`.
+    #[test]
+    fn inbound_block_reconstructed_for_every_served_hasher() {
+        let peer = PeerId::random();
+        let data = b"indexed transaction payload";
+
+        for multihash_code in [
+            0x12u64, // sha2-256
+            0x1b,    // keccak-256
+            0xb220,  // blake2b-256
+        ] {
+            let (expected, block) = served_block(multihash_code, data);
+
+            match block_to_response(&peer, block) {
+                Some(ResponseType::Block { cid, block }) => {
+                    assert_eq!(cid, expected, "wrong CID for multihash {multihash_code:#x}");
+                    assert_eq!(block, data, "wrong payload for multihash {multihash_code:#x}");
+                }
+                other => panic!(
+                    "block hashed with multihash {multihash_code:#x} was not reconstructed: {other:?}",
+                ),
+            }
+        }
+    }
+
+    #[test]
+    fn inbound_block_with_uncomputable_hasher_is_dropped() {
+        let peer = PeerId::random();
+        // 0x11 = SHA-1, deliberately not in the codetable feature set: the block cannot be
+        // verified, so it is dropped rather than delivered under an unverified CID.
+        let prefix = Prefix {
+            version: Version::V1,
+            codec: 0x55,
+            multihash_type: 0x11,
+            multihash_len: 20,
+        }
+        .to_bytes();
+        let block = schema::bitswap::Block {
+            prefix,
+            data: b"whatever".to_vec(),
+        };
+
+        assert!(block_to_response(&peer, block).is_none());
+    }
+
+    #[test]
+    fn substream_open_failure_clears_pending_actions() {
+        let peer = PeerId::random();
+        let substream = SubstreamId::from(0usize);
+        let mut bitswap = bitswap();
+
+        bitswap.pending_outbound.insert(peer, vec![pending_action()]);
+        bitswap.pending_substreams.insert(substream, peer);
+
+        bitswap.on_substream_open_failure(substream, SubstreamError::ConnectionClosed);
+
+        assert!(!bitswap.pending_outbound.contains_key(&peer));
+        assert!(!bitswap.pending_substreams.contains_key(&substream));
+    }
+
+    #[test]
+    fn dial_failure_clears_pending_actions() {
+        let peer = PeerId::random();
+        let mut bitswap = bitswap();
+
+        bitswap.pending_outbound.insert(peer, vec![pending_action()]);
+        bitswap.pending_dials.insert(peer);
+
+        bitswap.on_dial_failure(peer);
+
+        assert!(!bitswap.pending_outbound.contains_key(&peer));
+        assert!(!bitswap.pending_dials.contains(&peer));
+    }
+
+    #[test]
+    fn connection_closed_clears_peer_scoped_state() {
+        let peer = PeerId::random();
+        let other = PeerId::random();
+        let substream = SubstreamId::from(0usize);
+        let other_substream = SubstreamId::from(1usize);
+        let mut bitswap = bitswap();
+
+        bitswap.pending_outbound.insert(peer, vec![pending_action()]);
+        bitswap.pending_dials.insert(peer);
+        bitswap.pending_substreams.insert(substream, peer);
+        bitswap.pending_substreams.insert(other_substream, other);
+
+        bitswap.on_connection_closed(peer);
+
+        assert!(!bitswap.pending_outbound.contains_key(&peer));
+        assert!(!bitswap.pending_dials.contains(&peer));
+        assert!(!bitswap.pending_substreams.contains_key(&substream));
+        assert_eq!(
+            bitswap.pending_substreams.get(&other_substream),
+            Some(&other)
+        );
     }
 
     #[test]

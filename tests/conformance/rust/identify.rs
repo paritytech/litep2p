@@ -20,6 +20,8 @@
 // DEALINGS IN THE SOFTWARE.
 
 #![allow(clippy::large_enum_variant)]
+// `NetworkBehaviour` derive expands to unreachable code since Rust 1.100.
+#![allow(unreachable_code)]
 
 use futures::{Stream, StreamExt};
 use libp2p::{
@@ -38,7 +40,8 @@ use litep2p::{
     Litep2p,
 };
 
-// We create a custom network behaviour that combines gossipsub, ping and identify.
+// The derive wraps ping's Infallible handler input.
+#[allow(unreachable_code)]
 #[derive(NetworkBehaviour)]
 #[behaviour(out_event = "MyBehaviourEvent")]
 struct MyBehaviour {
