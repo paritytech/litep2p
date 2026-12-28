@@ -121,8 +121,16 @@ impl SubstreamHandleSet {
     }
 
     /// Insert new handle to [`SubstreamHandleSet`].
+    ///
+    /// A channel is not expected to open while its ID still has a handle.
     pub fn insert(&mut self, key: ChannelId, handle: SubstreamHandle) {
-        assert!(self.handles.insert(key, handle).is_none());
+        if self.handles.insert(key, handle).is_some() {
+            tracing::warn!(
+                target: LOG_TARGET,
+                channel_id = ?key,
+                "replaced the substream handle of a channel that was not closed",
+            );
+        }
         self.waker.wake();
     }
 
