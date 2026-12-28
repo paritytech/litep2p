@@ -23,17 +23,11 @@
 
 use crate::{
     protocol::libp2p::kademlia::{
-        bucket::{KBucket, KBucketEntry},
-        types::{ConnectionType, Distance, KademliaPeer, Key, U256},
-    },
-    transport::{
-        manager::address::{scores, AddressRecord},
-        Endpoint,
+        bucket::{KBucket, KBucketEntry, Node},
+        types::{ConnectionType, Distance, Key, U256},
     },
     PeerId,
 };
-
-use multiaddr::{Multiaddr, Protocol};
 
 /// Number of k-buckets.
 const NUM_BUCKETS: usize = 256;
@@ -122,99 +116,41 @@ impl RoutingTable {
         self.buckets[index.get()].entry(key)
     }
 
-    /// Update the addresses of the peer on dial failures.
-    ///
-    /// The addresses are updated with a negative score making them subject to removal.
-    pub fn on_dial_failure(&mut self, key: Key<PeerId>, addresses: &[Multiaddr]) {
-        tracing::trace!(
-            target: LOG_TARGET,
-            ?key,
-            ?addresses,
-            "on dial failure"
-        );
+    /// Get the node of `key` without reserving a slot for it.
+    pub fn get_mut(&mut self, key: &Key<PeerId>) -> Option<&mut Node> {
+        let index = BucketIndex::new(&self.local_key.distance(key))?;
 
-        if let KBucketEntry::Occupied(entry) = self.entry(key) {
-            for address in addresses {
-                entry.address_store.insert(AddressRecord::from_raw_multiaddr_with_score(
-                    address.clone(),
-                    scores::CONNECTION_FAILURE,
-                ));
-            }
-        }
+        self.buckets[index.get()].get_mut(key)
     }
 
-    /// Update the status of the peer on connection established.
-    ///
-    /// If the peer exists in the routing table, the connection is set to `Connected`.
-    /// If the endpoint represents an address we have dialed, the address score
-    /// is updated in the store of the peer, making it more likely to be used in the future.
-    pub fn on_connection_established(&mut self, key: Key<PeerId>, endpoint: Endpoint) {
-        tracing::trace!(target: LOG_TARGET, ?key, ?endpoint, "on connection established");
+    /// Set the connection of the peer to `Connected` if it exists in the routing table.
+    pub fn on_connection_established(&mut self, key: Key<PeerId>) {
+        tracing::trace!(target: LOG_TARGET, ?key, "on connection established");
 
-        if let KBucketEntry::Occupied(entry) = self.entry(key) {
-            entry.connection = ConnectionType::Connected;
-
-            if let Endpoint::Dialer { address, .. } = endpoint {
-                entry.address_store.insert(AddressRecord::from_raw_multiaddr_with_score(
-                    address,
-                    scores::CONNECTION_ESTABLISHED,
-                ));
-            }
+        if let Some(node) = self.get_mut(&key) {
+            node.connection = ConnectionType::Connected;
         }
     }
 
     /// Add known peer to [`RoutingTable`].
     ///
-    /// In order to bootstrap the lookup process, the routing table must be aware of
-    /// at least one node and of its addresses.
-    ///
     /// The operation is ignored when:
-    ///  - the provided addresses are empty
     ///  - the local node is being added
     ///  - the routing table is full
-    pub fn add_known_peer(
-        &mut self,
-        peer: PeerId,
-        addresses: Vec<Multiaddr>,
-        connection: ConnectionType,
-    ) {
+    pub fn add_known_peer(&mut self, peer: PeerId, connection: ConnectionType) {
         tracing::trace!(
             target: LOG_TARGET,
             ?peer,
-            ?addresses,
             ?connection,
             "add known peer"
         );
 
-        // TODO: https://github.com/paritytech/litep2p/issues/337 this has to be moved elsewhere at some point
-        let addresses: Vec<Multiaddr> = addresses
-            .into_iter()
-            .map(|address| {
-                let last = address.iter().last();
-                if std::matches!(last, Some(Protocol::P2p(_))) {
-                    address
-                } else {
-                    address.with(Protocol::P2p(peer.into()))
-                }
-            })
-            .collect();
-
-        if addresses.is_empty() {
-            tracing::debug!(
-                target: LOG_TARGET,
-                ?peer,
-                "tried to add zero addresses to the routing table"
-            );
-            return;
-        }
-
         match self.entry(Key::from(peer)) {
             KBucketEntry::Occupied(entry) => {
-                entry.push_addresses(addresses);
                 entry.connection = connection;
             }
             mut entry @ KBucketEntry::Vacant(_) => {
-                entry.insert(KademliaPeer::new(peer, addresses, connection));
+                entry.insert(Node::new(peer, connection));
             }
             KBucketEntry::LocalNode => tracing::warn!(
                 target: LOG_TARGET,
@@ -229,13 +165,13 @@ impl RoutingTable {
         }
     }
 
-    /// Get `limit` closest peers to `target` from the k-buckets.
-    pub fn closest<K: Clone>(&mut self, target: &Key<K>, limit: usize) -> Vec<KademliaPeer> {
+    /// Get the peers of the k-buckets in increasing distance to `target`.
+    pub fn closest<'a, K: Clone>(
+        &'a self,
+        target: &'a Key<K>,
+    ) -> impl Iterator<Item = &'a Node> + 'a {
         ClosestBucketsIter::new(self.local_key.distance(&target))
-            .flat_map(|index| self.buckets[index.get()].closest_iter(target))
-            .take(limit)
-            .cloned()
-            .collect()
+            .flat_map(move |index| self.buckets[index.get()].closest_iter(target))
     }
 }
 
@@ -340,20 +276,42 @@ mod tests {
             let peer = PeerId::random();
             let key = Key::from(peer);
             let mut entry = table.entry(key.clone());
-            entry.insert(KademliaPeer::new(peer, vec![], ConnectionType::Connected));
+            entry.insert(Node::new(peer, ConnectionType::Connected));
         }
 
         let target = Key::from(PeerId::random());
-        let closest = table.closest(&target, 60usize);
+        let closest: Vec<_> = table.closest(&target).collect();
+        assert!(!closest.is_empty());
         let mut prev = None;
 
-        for peer in &closest {
+        for peer in closest {
             if let Some(value) = prev {
                 assert!(value < target.distance(&peer.key));
             }
 
             prev = Some(target.distance(&peer.key));
         }
+    }
+
+    #[test]
+    fn unknown_peers_dont_take_bucket_slots() {
+        let own_key = Key::from(PeerId::random());
+        let mut table = RoutingTable::new(own_key.clone());
+        let mut farthest_bucket_peers = std::iter::repeat_with(PeerId::random).filter(|peer| {
+            BucketIndex::new(&own_key.distance(&Key::from(*peer))) == Some(BucketIndex(255))
+        });
+
+        for peer in farthest_bucket_peers.by_ref().take(20) {
+            table.on_connection_established(Key::from(peer));
+        }
+
+        let known: Vec<_> = farthest_bucket_peers.take(20).collect();
+        for peer in &known {
+            table.add_known_peer(*peer, ConnectionType::NotConnected);
+        }
+
+        let in_table = table.closest(&own_key).filter(|node| known.contains(&node.peer)).count();
+        assert_eq!(in_table, 20);
     }
 
     // generate random peer that falls in to specified k-bucket.
@@ -386,20 +344,14 @@ mod tests {
         let peer = PeerId::random();
         let key = Key::from(peer);
         let mut test = table.entry(key.clone());
-        let addresses = vec![];
 
         assert!(std::matches!(test, KBucketEntry::Vacant(_)));
-        test.insert(KademliaPeer::new(
-            peer,
-            addresses.clone(),
-            ConnectionType::Connected,
-        ));
+        test.insert(Node::new(peer, ConnectionType::Connected));
 
         match table.entry(key.clone()) {
             KBucketEntry::Occupied(entry) => {
                 assert_eq!(entry.key, key);
                 assert_eq!(entry.peer, peer);
-                assert_eq!(entry.addresses(), addresses);
                 assert_eq!(entry.connection, ConnectionType::Connected);
             }
             state => panic!("invalid state for `KBucketEntry`: {state:?}"),
@@ -417,7 +369,6 @@ mod tests {
             KBucketEntry::Occupied(entry) => {
                 assert_eq!(entry.key, key);
                 assert_eq!(entry.peer, peer);
-                assert_eq!(entry.addresses(), addresses);
                 assert_eq!(entry.connection, ConnectionType::NotConnected);
             }
             state => panic!("invalid state for `KBucketEntry`: {state:?}"),
@@ -437,7 +388,7 @@ mod tests {
             let mut entry = table.entry(key.clone());
 
             assert!(std::matches!(entry, KBucketEntry::Vacant(_)));
-            entry.insert(KademliaPeer::new(peer, vec![], ConnectionType::Connected));
+            entry.insert(Node::new(peer, ConnectionType::Connected));
         }
 
         // try to add another peer and verify the peer is rejected
@@ -466,7 +417,7 @@ mod tests {
                 let mut entry = table.entry(key.clone());
 
                 assert!(std::matches!(entry, KBucketEntry::Vacant(_)));
-                entry.insert(KademliaPeer::new(peer, vec![], ConnectionType::Connected));
+                entry.insert(Node::new(peer, ConnectionType::Connected));
 
                 (peer, key)
             })
@@ -493,21 +444,15 @@ mod tests {
         // try to add the previously rejected peer again and verify it's added
         let mut entry = table.entry(key.clone());
         assert!(std::matches!(entry, KBucketEntry::Vacant(_)));
-        entry.insert(KademliaPeer::new(
-            peer,
-            vec!["/ip6/::1/tcp/8888".parse().unwrap()],
-            ConnectionType::CanConnect,
-        ));
+        entry.insert(Node::new(peer, ConnectionType::CanConnect));
 
         // verify the node is still there
         let entry = table.entry(key.clone());
-        let addresses = vec!["/ip6/::1/tcp/8888".parse().unwrap()];
 
         match entry {
             KBucketEntry::Occupied(entry) => {
                 assert_eq!(entry.key, key);
                 assert_eq!(entry.peer, peer);
-                assert_eq!(entry.addresses(), addresses);
                 assert_eq!(entry.connection, ConnectionType::CanConnect);
             }
             state => panic!("invalid state for `KBucketEntry`: {state:?}"),
@@ -528,11 +473,7 @@ mod tests {
                 let mut entry = table.entry(key.clone());
 
                 assert!(std::matches!(entry, KBucketEntry::Vacant(_)));
-                entry.insert(KademliaPeer::new(
-                    peer,
-                    vec![],
-                    ConnectionType::NotConnected,
-                ));
+                entry.insert(Node::new(peer, ConnectionType::NotConnected));
 
                 (peer, key)
             })
@@ -547,11 +488,7 @@ mod tests {
 
         let mut entry = table.entry(key.clone());
         assert!(std::matches!(entry, KBucketEntry::Vacant(_)));
-        entry.insert(KademliaPeer::new(
-            peer,
-            vec!["/ip6/::1/tcp/8888".parse().unwrap()],
-            ConnectionType::CanConnect,
-        ));
+        entry.insert(Node::new(peer, ConnectionType::CanConnect));
     }
 
     #[test]

@@ -557,7 +557,13 @@ impl TransportManager {
         // We double checked above that the remote peer is not the local peer.
         // Limit addresses by the available connection capacity. The transport layer
         // handles dial concurrency via `max_parallel_dials`.
-        let dial_addresses = context.addresses.addresses(available_capacity);
+        let dial_addresses: Vec<_> = context
+            .addresses
+            .addresses(usize::MAX)
+            .into_iter()
+            .filter(|address| self.transport_manager_handle.supported_transport(address))
+            .take(available_capacity)
+            .collect();
         if dial_addresses.is_empty() {
             return Err(Error::NoAddressAvailable(peer));
         }
@@ -2166,6 +2172,36 @@ mod tests {
         );
 
         assert!(manager.dial(peer).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn dial_peer_with_only_unsupported_addresses() {
+        let mut manager = TransportManagerBuilder::new().build();
+        let _handle = manager.transport_handle(Arc::new(DefaultExecutor {}));
+        manager.register_transport(SupportedTransport::Tcp, Box::new(DummyTransport::new()));
+
+        let peer = PeerId::random();
+        let address = Multiaddr::empty()
+            .with(Protocol::Ip4(Ipv4Addr::new(127, 0, 0, 1)))
+            .with(Protocol::Udp(8888))
+            .with(Protocol::QuicV1)
+            .with(Protocol::P2p(peer.into()));
+        manager.peers.write().insert(
+            peer,
+            PeerContext {
+                state: PeerState::Disconnected { dial_record: None },
+                addresses: AddressStore::from_iter(std::iter::once(address)),
+            },
+        );
+
+        assert!(std::matches!(
+            manager.dial(peer).await,
+            Err(Error::NoAddressAvailable(_))
+        ));
+        assert!(std::matches!(
+            manager.peers.read().get(&peer).unwrap().state,
+            PeerState::Disconnected { .. }
+        ));
     }
 
     #[tokio::test]
