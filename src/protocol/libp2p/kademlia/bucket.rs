@@ -69,7 +69,17 @@ impl KBucket {
         }
     }
 
-    /// Get entry into the bucket.
+    #[cfg(test)]
+    pub fn len(&self) -> usize {
+        self.nodes.len()
+    }
+
+    /// The node of `key`, if present. Unlike [`KBucket::entry`], never claims a slot.
+    pub fn get_mut<K: Clone>(&mut self, key: &Key<K>) -> Option<&mut KademliaPeer> {
+        self.nodes.iter_mut().find(|node| &node.key == key)
+    }
+
+    /// Get entry into the bucket. A vacant entry claims a slot, so call it only to insert.
     // TODO: https://github.com/paritytech/litep2p/pull/184 should optimize this
     pub fn entry<K: Clone>(&mut self, key: Key<K>) -> KBucketEntry<'_> {
         for i in 0..self.nodes.len() {

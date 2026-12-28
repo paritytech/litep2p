@@ -122,6 +122,18 @@ impl RoutingTable {
         self.buckets[index.get()].entry(key)
     }
 
+    #[cfg(test)]
+    pub fn len(&self) -> usize {
+        self.buckets.iter().map(KBucket::len).sum()
+    }
+
+    /// The entry of `key`, if present. Unlike [`RoutingTable::entry`], never claims a slot, so
+    /// peers that are only connected leave no placeholder behind.
+    pub fn get_mut(&mut self, key: &Key<PeerId>) -> Option<&mut KademliaPeer> {
+        let index = BucketIndex::new(&self.local_key.distance(key))?;
+        self.buckets[index.get()].get_mut(key)
+    }
+
     /// Update the addresses of the peer on dial failures.
     ///
     /// The addresses are updated with a negative score making them subject to removal.
@@ -133,7 +145,7 @@ impl RoutingTable {
             "on dial failure"
         );
 
-        if let KBucketEntry::Occupied(entry) = self.entry(key) {
+        if let Some(entry) = self.get_mut(&key) {
             for address in addresses {
                 entry.address_store.insert(AddressRecord::from_raw_multiaddr_with_score(
                     address.clone(),
@@ -151,7 +163,7 @@ impl RoutingTable {
     pub fn on_connection_established(&mut self, key: Key<PeerId>, endpoint: Endpoint) {
         tracing::trace!(target: LOG_TARGET, ?key, ?endpoint, "on connection established");
 
-        if let KBucketEntry::Occupied(entry) = self.entry(key) {
+        if let Some(entry) = self.get_mut(&key) {
             entry.connection = ConnectionType::Connected;
 
             if let Endpoint::Dialer { address, .. } = endpoint {
@@ -329,6 +341,23 @@ impl Iterator for ClosestBucketsIter {
 mod tests {
     use super::*;
     use crate::protocol::libp2p::kademlia::types::ConnectionType;
+
+    #[test]
+    fn connection_events_of_unknown_peers_claim_no_slot() {
+        let mut table = RoutingTable::new(Key::from(PeerId::random()));
+        let address: Multiaddr = "/ip4/127.0.0.1/udp/1/quic-v1/webtransport".parse().unwrap();
+
+        for _ in 0..100 {
+            let key = Key::from(PeerId::random());
+            table.on_connection_established(
+                key.clone(),
+                Endpoint::listener(address.clone(), crate::types::ConnectionId::from(0)),
+            );
+            table.on_dial_failure(key, std::slice::from_ref(&address));
+        }
+
+        assert_eq!(table.len(), 0);
+    }
 
     #[test]
     fn closest_peers() {
